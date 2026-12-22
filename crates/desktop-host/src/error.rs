@@ -31,6 +31,8 @@ pub enum DesktopHostError {
     Wayland(String),
     /// An X11 connection or request failed.
     X11(String),
+    /// The system tray icon could not be registered.
+    Tray(String),
 }
 
 impl fmt::Display for DesktopHostError {
@@ -57,6 +59,7 @@ impl fmt::Display for DesktopHostError {
             ),
             Self::Wayland(reason) => write!(f, "Wayland error: {reason}"),
             Self::X11(reason) => write!(f, "X11 error: {reason}"),
+            Self::Tray(reason) => write!(f, "tray icon error: {reason}"),
         }
     }
 }

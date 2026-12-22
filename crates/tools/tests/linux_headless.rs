@@ -234,7 +234,6 @@ fn linux_headless_reports_unsupported_and_invalid_commands() {
         "test-web-shim",
         "probe-audio",
         "run-app",
-        "run-wallpaper",
     ] {
         assert!(unsupported_help.contains(unsupported));
         let error = dir.failure(&[unsupported]);

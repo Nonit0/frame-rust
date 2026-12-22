@@ -15,6 +15,7 @@ mod layer_shell;
 mod monitor;
 mod process;
 mod session;
+mod tray;
 mod unsupported;
 mod wallpaper;
 mod wayland;
@@ -31,7 +32,8 @@ pub use process::{
     signal_named_event, trim_process_tree_working_sets, trim_process_working_set,
 };
 pub use session::{DesktopHost, enumerate_monitors};
-pub use unsupported::{EmbeddedAppWallpaper, Synthetic24h2Host, SystemTrayIcon};
+pub use tray::SystemTrayIcon;
+pub use unsupported::{EmbeddedAppWallpaper, Synthetic24h2Host};
 pub use wallpaper::WallpaperWindow;
 pub use x11::poll_left_mouse_button;
 
@@ -140,7 +142,6 @@ mod tests {
             Err(DesktopHostError::Unsupported(_))
         ));
         assert!(Synthetic24h2Host::create(PixelRect::new(0, 0, 0, 0)).is_err());
-        assert!(SystemTrayIcon::new("frame-rust").is_err());
         assert_eq!(list_top_level_shell_windows(), (0, Vec::new()));
         assert_eq!(poll_left_mouse_button(), (false, false));
     }

@@ -36,9 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-pub use crate::TrayCommand;
 use crate::error::{Result, last_win32_err, win32_err};
 use crate::raii::{OwnedHwnd, WindowClassGuard};
+pub use crate::{TrayCommand, TrayLabels};
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 42;
 const TRAY_ICON_UID: u32 = 1;
@@ -58,42 +58,6 @@ const COLOR_MENU_TEXT: COLORREF = COLORREF(0x00F3_F3F3); // #f3f3f3
 const COLOR_MENU_CHECK: COLORREF = COLORREF(0x00E0_E0E0); // #e0e0e0
 
 static NEXT_TRAY_CLASS_ID: AtomicUsize = AtomicUsize::new(1);
-
-/// User-visible native tray menu labels. English defaults match the historical menu text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrayLabels {
-    /// Primary menu item reopening the UI window.
-    pub open_ui: String,
-    /// Pause toggle label when playback is running.
-    pub pause: String,
-    /// Pause toggle label when playback is paused.
-    pub resume: String,
-    /// Mute toggle label when audio is unmuted.
-    pub mute: String,
-    /// Mute toggle label when audio is muted.
-    pub unmute: String,
-    /// Advance to the next playlist/library wallpaper.
-    pub next_wallpaper: String,
-    /// Reload the active wallpaper.
-    pub reload: String,
-    /// Exit the application.
-    pub exit: String,
-}
-
-impl Default for TrayLabels {
-    fn default() -> Self {
-        Self {
-            open_ui: "Open frame-rust".to_string(),
-            pause: "Pause".to_string(),
-            resume: "Resume".to_string(),
-            mute: "Mute".to_string(),
-            unmute: "Unmute".to_string(),
-            next_wallpaper: "Next Wallpaper".to_string(),
-            reload: "Reload".to_string(),
-            exit: "Exit".to_string(),
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 struct TrayMenuItem {

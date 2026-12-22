@@ -26,6 +26,7 @@ pub mod pause;
 pub mod raii;
 #[cfg(windows)]
 pub mod tray;
+mod tray_labels;
 #[cfg(windows)]
 pub mod window;
 
@@ -63,7 +64,8 @@ pub use pause::{
 #[cfg(windows)]
 pub use pause::{query_battery_saver_active, query_on_battery_power, sample_live_pause_signals};
 #[cfg(windows)]
-pub use tray::{SystemTrayIcon, TrayLabels};
+pub use tray::SystemTrayIcon;
+pub use tray_labels::TrayLabels;
 #[cfg(windows)]
 pub use window::{Synthetic24h2Host, WallpaperWindow};
 

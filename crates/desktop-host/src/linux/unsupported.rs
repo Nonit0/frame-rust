@@ -1,4 +1,4 @@
-//! Linux placeholders for Windows-only desktop diagnostics, tray and application embedding.
+//! Linux placeholders for Windows-only desktop diagnostics and application embedding.
 //!
 //! Each type is uninhabited (a private `std::convert::Infallible` field); its constructor
 //! returns [`DesktopHostError::Unsupported`], so no value ever exists and the methods are
@@ -7,7 +7,7 @@
 use std::convert::Infallible;
 
 use super::{DesktopEmbedTarget, WallpaperWindow};
-use crate::{AppWallpaperConfig, DesktopHostError, PixelRect, Result, TrayCommand};
+use crate::{AppWallpaperConfig, DesktopHostError, PixelRect, Result};
 
 /// Synthetic Windows 24H2 test harness. Uninhabited on Linux.
 #[derive(Debug)]
@@ -45,50 +45,6 @@ impl Synthetic24h2Host {
     /// Returns the synthetic parent handle as `isize`.
     #[must_use]
     pub fn parent_hwnd_isize(&self) -> isize {
-        match self.never {}
-    }
-}
-
-/// System tray icon. Uninhabited on Linux.
-pub struct SystemTrayIcon {
-    never: Infallible,
-}
-
-impl Drop for SystemTrayIcon {
-    /// Never runs: the type is uninhabited. The impl keeps `drop(..)` meaningful to callers,
-    /// as on Windows where these types own OS resources.
-    fn drop(&mut self) {
-        match self.never {}
-    }
-}
-
-impl SystemTrayIcon {
-    /// Always returns `Err(Unsupported("system tray icon"))`.
-    pub fn new(tooltip: &str) -> Result<Self> {
-        let _ = tooltip;
-        Err(DesktopHostError::Unsupported("system tray icon"))
-    }
-
-    /// Always returns `Err(Unsupported("system tray icon"))`.
-    pub fn new_with_ui(tooltip: &str) -> Result<Self> {
-        let _ = tooltip;
-        Err(DesktopHostError::Unsupported("system tray icon"))
-    }
-
-    /// Always returns `Err(Unsupported("system tray icon"))`.
-    pub fn new_with_ui_and_icon(tooltip: &str, custom_icon_png: Option<&[u8]>) -> Result<Self> {
-        let _ = (tooltip, custom_icon_png);
-        Err(DesktopHostError::Unsupported("system tray icon"))
-    }
-
-    /// Updates menu checkmarks and the tooltip text.
-    pub fn update_status(&mut self, paused: bool, muted: bool, tooltip: &str) {
-        let _ = (paused, muted, tooltip);
-        match self.never {}
-    }
-
-    /// Drains queued tray commands.
-    pub fn poll_commands(&mut self) -> Vec<TrayCommand> {
         match self.never {}
     }
 }
