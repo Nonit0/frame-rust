@@ -47,7 +47,7 @@ Building from source, dependencies and command line use: [docs/linux.md](docs/li
 | Xfce, MATE | X11 | covered | yes |
 | i3, Openbox | X11 | none | yes |
 | KDE Plasma 6 | Wayland | covered | yes |
-| GNOME 51 | Wayland, with the extension | see [GNOME.md](docs/linux/GNOME.md) | yes |
+| GNOME 46 and 51 | Wayland, with the extension | see [GNOME.md](docs/linux/GNOME.md) | yes |
 | Sway, Hyprland | Wayland | none | full screen |
 | labwc | Wayland | none | yes |
 

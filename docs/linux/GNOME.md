@@ -15,7 +15,7 @@ Without the extension the worker refuses to start (it would otherwise show up as
 
 - Ubuntu 26.04 (GNOME Shell 50) on Wayland is the primary target. GNOME 46 (Ubuntu 24.04) is the
   floor and works with documented limits. GNOME 47–49 are declared in the extension metadata but
-  untested. This fork was tested on GNOME 51. X11 sessions do not use the extension.
+  untested. This fork was tested on GNOME 46 and 51. X11 sessions do not use the extension.
 - A Vulkan-capable GPU and driver (`vulkaninfo --summary` lists a device).
 - The `gnome-extensions` tool (package `gnome-shell`, normally preinstalled).
 - To build from source: see [Build prerequisites](MANUAL_TESTS.md#build-prerequisites) (`libwayland-dev` is needed for the Wayland client).
