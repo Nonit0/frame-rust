@@ -2627,8 +2627,8 @@ impl ParticleLayer {
                         };
                         let tangent = cross3(axis, radial);
                         let radius = length3(radial).max(1.0);
-                        for i in 0..3 {
-                            p.vel[i] += tangent[i] / radius * speed * motion_dt;
+                        for (vel, tangent) in p.vel.iter_mut().zip(tangent) {
+                            *vel += tangent / radius * speed * motion_dt;
                         }
 
                         // Flag 2 ("maintain distance to center"): turn the motion into an orbit.
@@ -2636,12 +2636,12 @@ impl ParticleLayer {
                         if flags & 2 != 0 && reach > 1e-3 {
                             let outward = to_particle.map(|c| c / reach);
                             let escaping = dot3(p.vel, outward);
-                            for i in 0..3 {
-                                p.vel[i] -= outward[i] * escaping;
+                            for (vel, outward) in p.vel.iter_mut().zip(outward) {
+                                *vel -= outward * escaping;
                             }
                             let pull = dot3(p.vel, p.vel) / reach * motion_dt;
-                            for i in 0..3 {
-                                p.vel[i] -= outward[i] * pull;
+                            for (vel, outward) in p.vel.iter_mut().zip(outward) {
+                                *vel -= outward * pull;
                             }
                         }
                     }

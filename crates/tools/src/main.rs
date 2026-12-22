@@ -903,6 +903,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
             .unwrap_or_default();
     let display_ov = saved_settings.display_override_for_path(Path::new(input));
+    #[cfg(windows)]
     let css_filter = display_ov.to_css_filter();
     let pause_policy = if has_flag(flag_args, "--no-pause") || synthetic {
         PausePolicy::disabled()

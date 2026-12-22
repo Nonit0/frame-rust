@@ -1207,9 +1207,15 @@ mod tests {
             name: "Chill".into(),
             items: vec!["c:/wallpapers/a".into()],
         });
-        assert!(cfg.hide_wallpaper(Path::new(r"C:\Wallpapers\Extra.mp4")));
-        assert!(!cfg.hide_wallpaper(Path::new("c:/wallpapers/extra.mp4")));
-        assert!(cfg.is_hidden(Path::new(r"C:\Wallpapers\Extra.mp4")));
+        // Two spellings of one file: Windows paths ignore case and separators, Linux ones do not.
+        let (shown, respelled) = if cfg!(target_os = "linux") {
+            ("/wallpapers/Extra.mp4", "/wallpapers/Extra.mp4/")
+        } else {
+            (r"C:\Wallpapers\Extra.mp4", "c:/wallpapers/extra.mp4")
+        };
+        assert!(cfg.hide_wallpaper(Path::new(shown)));
+        assert!(!cfg.hide_wallpaper(Path::new(respelled)));
+        assert!(cfg.is_hidden(Path::new(shown)));
 
         cfg.set_monitor_playlist(
             r"\\.\DISPLAY1",
