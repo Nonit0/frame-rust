@@ -353,11 +353,13 @@ impl X11Host {
                 &self.atoms,
                 added.clone(),
             )?;
-            if !self.concealed.get() {
-                window.reveal(&self.atoms);
-            }
             self.windows.push(WallpaperWindow::from_x11(window));
-            self.check_stacking = true;
+        }
+        if !diff.added.is_empty() {
+            self.stack_below_icons();
+            if !self.concealed.get() {
+                self.reveal_windows();
+            }
         }
         if !diff.updated.is_empty() {
             self.wait_until_placed();

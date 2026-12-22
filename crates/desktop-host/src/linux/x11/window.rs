@@ -29,9 +29,14 @@ use super::{Atoms, x11_err};
 use crate::{MonitorInfo, Result};
 
 /// `WM_CLASS` class of every wallpaper window, used to tell them from the icon window.
-pub(super) const WALLPAPER_CLASS: &str = "Frame-rust-wallpaper";
+///
+/// `nemo-desktop` refuses to draw icons when it starts and finds a desktop window of another
+/// program, unless its class contains one of the names in `org.nemo.desktop
+/// ignored-desktop-handlers`. `csd-background`, Cinnamon's own background, is in that list by
+/// default, so carrying the name lets icons come back whichever of the two starts first.
+pub(super) const WALLPAPER_CLASS: &str = "Frame-rust-csd-background";
 /// `WM_CLASS` instance of every wallpaper window.
-const WALLPAPER_INSTANCE: &str = "frame-rust-wallpaper";
+const WALLPAPER_INSTANCE: &str = "frame-rust-csd-background";
 /// `_NET_WM_DESKTOP` value that means "on every workspace".
 const ALL_DESKTOPS: u32 = 0xFFFF_FFFF;
 /// `_NET_WM_BYPASS_COMPOSITOR` value that asks to always stay composited.
