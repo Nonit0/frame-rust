@@ -20,7 +20,7 @@ use x11rb::rust_connection::RustConnection;
 
 use super::pause::sample_windows;
 use super::power::PowerMonitor;
-use super::window::{HelperWindow, RenderConnection, WALLPAPER_CLASS, X11Window};
+use super::window::{HelperWindow, RenderConnection, WALLPAPER_CLASS, X11Window, server_time};
 use super::{Atoms, connect, monitors, read_atoms, read_u32s, x11_err};
 use crate::linux::{
     DesktopEmbedTarget, DesktopHierarchySnapshot, EmbeddingMode, NativeWindowHandle,
@@ -420,8 +420,9 @@ impl X11Host {
         let managed = self.wait_for_stacking(|host, stacking| {
             host.x11_windows().all(|w| stacking.contains(&w.id()))
         });
+        let time = server_time();
         for window in self.x11_windows() {
-            window.lower();
+            window.lower(&self.atoms, time);
         }
         // Without a window manager the X server has already restacked them.
         if !managed {

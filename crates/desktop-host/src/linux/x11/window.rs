@@ -16,6 +16,7 @@ use raw_window_handle::{
 use x11rb::connection::Connection;
 use x11rb::errors::ConnectionError;
 use x11rb::properties::{WmHints, WmSizeHints, WmSizeHintsSpecification};
+use x11rb::protocol::Event;
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask,
@@ -179,7 +180,20 @@ impl X11Window {
     }
 
     /// Asks the window manager to put the window at the bottom of its layer.
-    pub(super) fn lower(&self) {
+    ///
+    /// Mutter and Muffin ignore the request (and flag the window as urgent) while the active
+    /// window was used more recently than this one, so `time`, the current server time, goes
+    /// first. Once the window is mapped the property no longer affects focus.
+    pub(super) fn lower(&self, atoms: &Atoms, time: Option<u32>) {
+        if let Some(time) = time {
+            let _ = self.host.change_property32(
+                PropMode::REPLACE,
+                self.id,
+                atoms._NET_WM_USER_TIME,
+                AtomEnum::CARDINAL,
+                &[time],
+            );
+        }
         let aux = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
         let _ = self.host.configure_window(self.id, &aux);
         let _ = self.host.flush();
@@ -322,6 +336,43 @@ fn describe(
         &[],
     )?;
     Ok(())
+}
+
+/// Returns the X server's clock, which only events carry.
+///
+/// Uses a connection of its own so that waiting for the event cannot take one of the host's.
+pub(super) fn server_time() -> Option<u32> {
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let window = conn.generate_id().ok()?;
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        window,
+        conn.setup().roots[screen].root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        x11rb::COPY_FROM_PARENT,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .ok()?;
+    // An empty append changes nothing but still sends the event.
+    conn.change_property8(
+        PropMode::APPEND,
+        window,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        &[],
+    )
+    .ok()?;
+    conn.flush().ok()?;
+    loop {
+        if let Event::PropertyNotify(event) = conn.wait_for_event().ok()? {
+            return Some(event.time);
+        }
+    }
 }
 
 /// A one-pixel, fully transparent ordinary window, destroyed on drop.
