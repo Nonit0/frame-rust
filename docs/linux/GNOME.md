@@ -3,8 +3,8 @@
 frame-rust renders live wallpapers behind all windows on every monitor of a GNOME Shell session
 on Wayland. GNOME's compositor (Mutter) has no `wlr-layer-shell`, so frame-rust uses two parts:
 
-- the **worker** (`frame-tools run-color`, `run-scene`, `run-live2d`), which opens one ordinary
-  Wayland window per monitor and draws into it with Vulkan;
+- the **worker** (`frame-tools`, which the library window also starts), which opens one ordinary
+  Wayland window per monitor and draws into it;
 - a small **GNOME Shell extension** (`linux/gnome-shell-extension/frame-rust@zamiul-rashid.github.io`)
   that moves those windows behind everything, hides them from Alt-Tab, the overview and the dash,
   and tells the worker where the cursor and the monitors are.
@@ -15,14 +15,17 @@ Without the extension the worker refuses to start (it would otherwise show up as
 
 - Ubuntu 26.04 (GNOME Shell 50) on Wayland is the primary target. GNOME 46 (Ubuntu 24.04) is the
   floor and works with documented limits. GNOME 47–49 are declared in the extension metadata but
-  untested. X11 sessions are out of scope.
+  untested. This fork was tested on GNOME 51. X11 sessions do not use the extension.
 - A Vulkan-capable GPU and driver (`vulkaninfo --summary` lists a device).
 - The `gnome-extensions` tool (package `gnome-shell`, normally preinstalled).
 - To build from source: see [Build prerequisites](MANUAL_TESTS.md#build-prerequisites) (`libwayland-dev` is needed for the Wayland client).
 
 ## Install the extension
 
-From the repository root:
+The packages already install it: log out and back in, then run the `enable` command below. To install
+it from the repository instead:
+
+From its root:
 
 ```bash
 gnome-extensions pack --extra-source=LICENSE linux/gnome-shell-extension/frame-rust@zamiul-rashid.github.io
@@ -52,14 +55,15 @@ Ctrl-C. Press Ctrl-C (or close the terminal) to remove the wallpaper.
 ### What the worker and the extension do (and why they register)
 
 1. The worker checks that the extension owns `io.github.frame_rust.Wallpaper` on the session bus
-   and speaks protocol version 1. If not, it exits with `GnomeExtensionMissing` **before** creating
+   and speaks protocol version 1 or 2. If not, it exits with `GnomeExtensionMissing` **before** creating
    any window.
 2. It calls `Register()` on `io.github.frame_rust.Wallpaper1`. The extension then adopts only
    windows that belong to a registered worker process (it binds the window's process ID to the
    caller). **Why:** any other program can set the same app id and title, and without this check it
    could make the extension pin, resize or hide an arbitrary window.
 3. The extension sends `CursorMoved` (at most 30 per second) and `MonitorsChanged` **only** to
-   registered workers, not to every program on the session bus. Neither signal is sent while the
+   registered workers, not to every program on the session bus. Protocol 2 adds `WindowsChanged`, with the
+   visible windows, so that the worker can pause behind maximized and full-screen ones. Neither signal is sent while the
    screen is locked (`MonitorsChanged` is withheld too; the worker re-reads the layout with
    `GetMonitors` when it needs it).
 4. The worker keeps the same D-Bus connection for its whole life, since the registration belongs
@@ -72,7 +76,7 @@ Ctrl-C. Press Ctrl-C (or close the terminal) to remove the wallpaper.
    adopted again without restarting the worker. While the extension is gone the wallpaper window is
    an ordinary window (the worker logs this once).
 
-Wallpaper clicks are received but ignored, as on Windows.
+Web wallpapers and scenes receive clicks.
 
 ## Video and image wallpapers
 
@@ -87,7 +91,7 @@ cargo run -p frame-tools --release -- run-video path/to/picture.png --seconds 30
 - `--monitor <connector>` plays on one monitor, `--scale fill|fit|stretch|center` picks the scaling, `--unmute` and `--volume` control audio (muted by default).
 - **Hardware decoding:** mpv is started with `hwdec=auto-safe`, so NVDEC or VA-API is used where the driver allows, otherwise it decodes in software and still plays. Check the `hwdec=...` value in the line printed after start (`nvdec-copy`, `vaapi-copy`, or `no`). `--backend software` forces software decoding. The other `--backend` values are Windows-only and ignored.
 - If `libmpv.so.2` cannot be loaded, `run-video` exits with status 1 and lists the places it searched. `FRAME_MPV_DLL=<path>` or `--mpv-dll <path>` points at a specific library.
-- Known limits: the GPU and decoder keep working while the wallpaper is hidden or covered (pausing on fullscreen, battery and lock arrives in a later slice); the 32 px GNOME 46 strip and the overview limits above apply; Intel VA-API was not tested on the development machine.
+- Known limits: the 32 px GNOME 46 strip and the overview limits above apply; Intel VA-API was not tested on the development machine.
 
 ## Uninstall
 
@@ -102,10 +106,10 @@ Log out and in to unload it from a running session.
 
 | Symptom | Cause and fix |
 |---|---|
-| `frame-rust GNOME Shell extension is not installed or not enabled: see docs/linux/GNOME.md` (`GnomeExtensionMissing`) | The extension is not installed, not enabled, was installed after the session started (log out and in), runs a different protocol version, or the worker could not call `Register()`. Check `gnome-extensions info frame-rust@zamiul-rashid.github.io` and `journalctl --user -b /usr/bin/gnome-shell`. |
+| `frame-rust GNOME Shell extension is not installed or not enabled` (`GnomeExtensionMissing`) | The extension is not installed, not enabled, was installed after the session started (log out and in), runs a different protocol version, or the worker could not call `Register()`. Check `gnome-extensions info frame-rust@zamiul-rashid.github.io` and `journalctl --user -b /usr/bin/gnome-shell`. |
 | A normal window titled `frame-rust-wallpaper@<monitor>` is visible, in Alt-Tab or on the dash | The extension is off, was restarted and the worker has not re-registered yet, or it did not adopt the window (for example, it is not registered). Check `gnome-extensions info`, stop the worker, enable the extension, and run it again. |
-| `Wayland error: ...` on start | No reachable Wayland display. frame-rust needs `WAYLAND_DISPLAY` from a GNOME Wayland session; X11 sessions are not supported. |
-| `this Wayland compositor is not supported on Linux yet` | `XDG_CURRENT_DESKTOP` does not contain `GNOME`. Only GNOME is supported in this slice. |
+| `Wayland error: ...` on start | No reachable Wayland display. frame-rust needs `WAYLAND_DISPLAY` from the Wayland session. |
+| `this Wayland compositor is not supported on Linux yet` | The compositor has no layer shell and `XDG_CURRENT_DESKTOP` does not contain `GNOME`. |
 | `span mode is not supported on Linux yet` | `span_all_monitors` is not available yet; run one wallpaper per monitor. |
 
 ## Known limits
@@ -137,8 +141,7 @@ Log out and in to unload it from a running session.
   icons that end up behind the wallpaper.
 - GNOME 47–49 are untested. NVIDIA and real KMS (non-virtual) outputs are untested.
 - While idle the worker wakes about 125 times per second (it waits for Wayland events in 8 ms slices so it never competes with the Vulkan presenter for the socket); a longer-slice wait is a known follow-up for power use.
-- Pause states are always "active" for now; fullscreen, battery and lock-screen pausing arrive
-  in a later slice.
+- Pausing behind other windows needs version 2 of the extension protocol, which this fork includes.
 
 ## Owner questions
 

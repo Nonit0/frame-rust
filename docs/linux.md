@@ -1,16 +1,13 @@
-# Experimental Linux support (x86_64)
+# Linux (x86_64)
 
-On X11 frame-rust offers the library window, the tray icon and every wallpaper type except Windows applications. On
-Wayland it only offers the command line wallpapers described below. The headless tools need no desktop at all. The
-Windows application and release workflows retain their existing behavior.
+Packages and the list of tested desktops are in the [README](../README.md). This page covers building from source, how the
+desktop support works and the command line.
 
-## Linux Mint, Ubuntu and Debian (X11)
-
-Developed and tested on Linux Mint 22 with Cinnamon.
+## Build on Linux Mint, Ubuntu and Debian
 
 ```sh
 sudo apt install build-essential pkg-config libasound2-dev libwayland-dev \
-  libgtk-3-dev libwebkit2gtk-4.1-dev libmpv2
+  libgtk-3-dev libwebkit2gtk-4.1-dev libmpv2 libgtk-layer-shell0
 cargo build --release --locked -p frame-ui -p frame-tools
 scripts/install-linux.sh
 ```
@@ -25,8 +22,10 @@ YouTube wallpapers also need `yt-dlp` and, to join downloaded video and audio,
 
 ### How it works on X11
 
-- One window per monitor, below every other window and below the icons of
-  `nemo-desktop`. It takes no focus or clicks and is on every workspace.
+- One window per monitor, below every other window. It takes no focus or clicks
+  and is on every workspace. It goes below desktop icons when their window is
+  transparent, as in Cinnamon. Xfce and MATE paint their own background in that
+  window, so there the wallpaper goes above it and covers the icons.
 - Rendering pauses behind a full-screen or maximized window, while the screen
   is locked or off, and on battery. Settings has a switch for each case.
 - The integrated GPU is preferred. `--high-perf` or Settings selects the other one.
@@ -36,6 +35,38 @@ YouTube wallpapers also need `yt-dlp` and, to join downloaded video and audio,
   frame-rust does not download the covers that some players publish as web links.
 - Web wallpapers run in WebKitGTK, not Chromium, so some may look different.
 - Ctrl+Alt+P pauses, Ctrl+Alt+M mutes and Ctrl+Alt+N changes the wallpaper.
+
+### How it works on Wayland
+
+Two ways to place the wallpaper, chosen automatically:
+
+- **`wlr-layer-shell`** (Sway, Hyprland, labwc, KDE Plasma and others): a surface on the
+  background layer. On Plasma it goes one layer up, because Plasma's own desktop
+  window would hide it; Plasma's icons and widgets are covered meanwhile, but
+  clicks reach them.
+- **GNOME**, which has no layer shell: the GNOME Shell extension puts the window
+  behind the others. See [linux/GNOME.md](linux/GNOME.md).
+
+Pausing needs the list of windows. It comes from `wlr-foreign-toplevel-management`,
+from a temporary KWin script on Plasma, or from the GNOME extension. Tiled windows
+that fill a workspace in Sway or Hyprland do not count as maximized.
+
+Web wallpapers open their own window, which needs `gtk-layer-shell` everywhere but
+on GNOME.
+
+Wayland gives apps no global shortcuts. Bind these commands to keys in the settings
+of your desktop; they act on the running instance:
+
+```sh
+frame-rust --pause   # pause or resume
+frame-rust --mute    # mute or unmute
+frame-rust --next    # next wallpaper
+```
+
+In Sway, for example: `bindsym Ctrl+Mod1+p exec frame-rust --pause`.
+
+GNOME shows no tray icons without an extension such as AppIndicator. Open frame-rust
+again from the application menu to bring its window back.
 
 ### Wallpaper Engine scenes
 
@@ -54,7 +85,7 @@ frame-tools run-scene /path/to/workshop/content/431960/<id> \
 Install the build tools, ALSA headers, GTK, WebKitGTK, Vulkan loader and fallback fonts:
 
 ```sh
-sudo pacman -S --needed base-devel alsa-lib wayland gtk3 webkit2gtk-4.1 vulkan-icd-loader ttf-dejavu
+sudo pacman -S --needed base-devel alsa-lib wayland gtk3 webkit2gtk-4.1 gtk-layer-shell mpv vulkan-icd-loader ttf-dejavu
 ```
 
 Use stable Rust with Cargo, rustfmt and Clippy. If you manage Rust through
@@ -147,65 +178,30 @@ Flatpak Steam data location. It reads `steamapps/libraryfolders.vdf` and
 `config/libraryfolders.vdf` for additional libraries, including a separate
 Workshop library. Explicit asset and library directory overrides are retained.
 
-## Desktop wallpapers on GNOME
+## Wallpapers from the command line
 
-On GNOME (Wayland), `frame-tools run-scene`, `run-color`, `run-live2d` and
-`run-video` place wallpaper windows behind the desktop through a Wayland desktop
-host and a small GNOME Shell extension. `run-video` plays videos, GIFs and still
-images through the system `libmpv.so.2` (Ubuntu package `libmpv2`) on EGL. Install the extension and see the supported GNOME versions
-in [docs/linux/GNOME.md](linux/GNOME.md). Other desktop commands remain unsupported.
-
-## Desktop wallpapers on Hyprland (experimental)
-
-The Wayland host selects the background-layer backend when the compositor
-advertises `zwlr_layer_shell_v1`. Otherwise, it uses the GNOME Shell extension
-on GNOME. Hyprland does not require the GNOME extension. Other layer-shell
-compositors are not yet verified.
-
-Install the Wayland dependencies above and your GPU's Vulkan driver. For video
-wallpapers, install the system libmpv and EGL implementation:
+`frame-tools` runs one wallpaper without the library window. These work on X11 and
+on Wayland; Ctrl+C stops them.
 
 ```sh
-sudo pacman -S --needed mpv libglvnd
-cargo build --locked -p frame-tools
+frame-tools run-scene /path/to/scene
+frame-tools run-live2d /path/to/model3.json
+frame-tools run-video /path/to/video.mp4 --mute
+frame-tools run-web /path/to/folder
+frame-tools run-music
 ```
 
-Run inside your Hyprland session. Use `hyprctl monitors` to find the output name.
-Omit `--monitor` to run on all outputs; the examples use `eDP-1`, so replace it
-with your connector name.
+`--monitor <name>` uses one output, `--seconds <n>` stops after that time and
+`--no-pause` keeps drawing behind other windows.
 
-```sh
-target/debug/frame-tools run-color --monitor eDP-1 --seconds 10
-target/debug/frame-tools run-scene /path/to/scene --monitor eDP-1 --seconds 10
-target/debug/frame-tools run-live2d /path/to/model3.json --monitor eDP-1 --seconds 10
-target/debug/frame-tools run-video /path/to/video.mp4 --monitor eDP-1 --seconds 10 --mute
-```
+If the host cannot connect on Wayland, check `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`. If it
+reports an unsupported compositor, check that it advertises layer-shell. For Vulkan
+errors check the GPU driver. For video errors check that `libmpv.so.2` can be loaded
+and EGL is available.
 
-The scene example in the headless section also works as a minimal desktop smoke
-fixture. Stop any other wallpaper daemon if its background obscures frame-rust.
-Press Ctrl+C to stop the worker. No screen space is reserved, and the layer
-surface does not accept keyboard or pointer input.
+### Hyprland on real hardware
 
-To check layer-shell configuration and repeated startup without mapping a
-wallpaper, run inside a session:
-
-```sh
-cargo test --locked -p frame-desktop-host layer_shell_host_configures_target_and_restarts -- --ignored --nocapture
-```
-
-For actual rendering, run the four commands above and verify the wallpaper
-appears on the selected output, application windows remain above it, input
-works normally, and the wallpaper disappears on exit. Repeat without
-`--monitor` and check monitor hotplug and scale changes on a multi-output setup.
-
-If the host cannot connect, check `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`. If it
-reports an unsupported compositor, check that it advertises layer-shell.
-For Vulkan initialization failures check the installed GPU driver. For video
-failures check that `libmpv.so.2` can be loaded and EGL is available.
-
-### Native verification
-
-Tested on Arch Linux x86_64 (Hyprland), with Intel Iris Xe graphics and
+The author of the layer-shell backend tested on Arch Linux x86_64 (Hyprland), with Intel Iris Xe graphics and
 one 1920×1080 output at 60 Hz and 125% scale:
 
 - Layer-shell configuration and repeated startup.
@@ -222,13 +218,16 @@ and live scale changes have not been verified on Hyprland.
 
 - Windows applications (`.exe`) cannot be used as wallpapers, and the updater for
   the Windows installer is hidden.
-- On Wayland, web wallpapers, input forwarding and pause policies are
-  unsupported. On layer-shell, global cursor tracking is also unavailable.
-  Hyprland support is experimental; see the verification coverage above.
+- On Wayland one wallpaper cannot span several monitors.
 - Embedded MP4 scene textures are unsupported.
 - Linux text rendering uses scene fonts or common system fallback fonts.
   Text metrics may differ from Windows fonts.
-- X11 desktops other than Cinnamon have not been tested.
-- There are no prebuilt Linux packages.
+- KDE Plasma on X11, COSMIC and Cinnamon on Wayland have not been tested. The
+  Wayland session of Cinnamon needs a version with layer shell.
 
-Multi-monitor spanning and compositor-specific pause on Wayland remain out of scope.
+## Packages
+
+`scripts/package-linux.sh` builds `dist/` from a release build: a `tar.gz` and, with
+[nfpm](https://nfpm.goreleaser.com) installed, `.deb`, `.rpm` and Arch packages. The
+`Linux packages` workflow does it on Ubuntu 22.04, so that the result runs with
+glibc 2.35 or newer, and publishes a release for tags like `linux-v2.5.2-1`.
