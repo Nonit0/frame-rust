@@ -2,14 +2,14 @@
 //! benchmarks, Phase 1 animated color runner, Phase 2 video runner, and future format tools).
 
 mod live2d;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod music;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod phase3;
 mod phase4a;
 mod phase4b;
 mod phase5;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod stream;
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -87,9 +87,9 @@ fn main() -> ExitCode {
         "run-video" => cmd_run_video(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "video-thumb" => cmd_video_thumb(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "run-stream" => stream::cmd_run_stream(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "probe-libmpv" => stream::cmd_probe_libmpv(&args[1..]),
         #[cfg(windows)]
         "bench-video" => cmd_bench_video(&args[1..]),
@@ -104,13 +104,13 @@ fn main() -> ExitCode {
         "render-live2d" => live2d::cmd_render_live2d(&args[1..]),
         #[cfg(any(windows, target_os = "linux"))]
         "run-live2d" => live2d::cmd_run_live2d(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "run-music" => music::cmd_run_music(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "run-web" => phase3::cmd_run_web(&args[1..]),
         #[cfg(windows)]
         "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "probe-audio" => cmd_probe_audio(&args[1..]),
         "list-library" => phase5::cmd_list_library(&args[1..]),
         "show-config" => phase5::cmd_show_config(&args[1..]),
@@ -125,9 +125,8 @@ fn main() -> ExitCode {
             "{cmd} is unsupported on this platform; only headless commands are available"
         )),
         #[cfg(target_os = "linux")]
-        "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "bench-video" | "run-music"
-        | "run-stream" | "probe-libmpv" | "run-web" | "test-web-shim" | "probe-audio"
-        | "run-app" => Err(format!(
+        "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "bench-video"
+        | "test-web-shim" | "run-app" => Err(format!(
             "{cmd} is unsupported on this platform; only headless commands are available"
         )),
         "help" | "--help" | "-h" => {
@@ -1402,14 +1401,14 @@ fn cmd_bench_video(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn cmd_probe_audio(args: &[String]) -> Result<(), String> {
     let seconds = parse_u64_flag(args, "--seconds", 2).clamp(1, 30);
     let mut cap = frame_audio::WasapiLoopbackCapture::start();
     let start = Instant::now();
     let mut max_peak = 0.0f32;
     let mut ticks = 0u32;
-    println!("Probing Windows WASAPI loopback audio for {seconds}s...");
+    println!("Probing loopback audio of the default output for {seconds}s...");
     while start.elapsed() < Duration::from_secs(seconds) {
         thread::sleep(Duration::from_millis(200));
         let snap = cap.snapshot();
@@ -1428,7 +1427,7 @@ fn cmd_probe_audio(args: &[String]) -> Result<(), String> {
         );
     }
     cap.stop();
-    println!("WASAPI probe complete: ticks={ticks}, max_peak={max_peak:.4}");
+    println!("Audio probe complete: ticks={ticks}, max_peak={max_peak:.4}");
     Ok(())
 }
 
@@ -1671,9 +1670,13 @@ fn print_help() {
           run-scene <scene-dir-or-pkg> [--fps N] [--seconds N] [--monitor NAME] [--we-assets <path>] [--no-pause] [--high-perf] [--mute] [--volume 0..100]
           run-live2d <model3-or-dir> [--fps N] [--seconds N] [--monitor NAME] [--high-perf] [--no-pause] [--no-tray]
           run-video <video-gif-image-or-project-dir> [--seconds N] [--monitor NAME] [--backend software] [--mute]
+          run-web <web-dir-or-html> [--fps N] [--seconds N] [--monitor NAME] [--mute] [--no-pause] (X11 only)
+          run-music [--source all|spotify] [--fps N] [--seconds N] [--no-visualizer] [--no-pause]
+          run-stream <stream-project-dir> [--seconds N] [--monitor NAME] [--volume 0..100] [--unmute]
+          probe-audio [--seconds N]   Print the spectrum of the default output
+          probe-libmpv [--mpv-dll <path>]
         Unsupported commands:
-          probe-desktop, test-gdi-embed, bench-wgpu-24h2, bench-video, run-web,
-          run-music, run-stream, test-web-shim, probe-audio, run-app"
+          probe-desktop, test-gdi-embed, bench-wgpu-24h2, bench-video, test-web-shim, run-app"
     );
 }
 

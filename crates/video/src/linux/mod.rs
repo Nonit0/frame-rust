@@ -16,7 +16,7 @@ pub(crate) use render::RenderThread;
 
 use crate::error::{Result, VideoError};
 use crate::mpv_ffi::{MpvHandle, MpvLibrary};
-use crate::player::{MpvRenderBackend, VideoPlayerConfig};
+use crate::player::{MpvRenderBackend, STREAM_OPTIONS, VideoPlayerConfig};
 
 /// Pre-init mpv options shared with the Windows player (minimal RAM, CPU and startup latency).
 /// Each is non-fatal if an older libmpv rejects it.
@@ -134,6 +134,16 @@ where
     for (opt, val) in TUNING_OPTIONS {
         if let Err(err) = handle.set_option_string(opt, val) {
             tracing::debug!(option = opt, value = val, error = %err, "optional mpv tuning skipped");
+        }
+    }
+    if config.stream_mode {
+        for (opt, val) in STREAM_OPTIONS {
+            if let Err(err) = handle.set_option_string(opt, val) {
+                tracing::debug!(option = opt, error = %err, "optional stream mpv option skipped");
+            }
+        }
+        if !config.stream_include_audio {
+            let _ = handle.set_option_string("aid", "no");
         }
     }
     for (opt, val) in BACKEND_OPTIONS {

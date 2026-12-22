@@ -153,6 +153,25 @@ pub struct StreamLoadOptions {
     pub include_audio: bool,
 }
 
+/// Network buffering options for `stream_mode`, applied after the local-file tuning.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) const STREAM_OPTIONS: [(&str, &str); 8] = [
+    ("terminal", "no"),
+    ("msg-level", "all=no"),
+    ("cache", "yes"),
+    ("demuxer-max-bytes", "64MiB"),
+    ("demuxer-max-back-bytes", "16MiB"),
+    ("demuxer-readahead-secs", "25"),
+    (
+        "demuxer-lavf-o",
+        "protocol_whitelist=https,tls,tcp,hls,crypto",
+    ),
+    (
+        "stream-lavf-o",
+        "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+    ),
+];
+
 impl Default for VideoPlayerConfig {
     fn default() -> Self {
         Self {
@@ -365,22 +384,7 @@ impl VideoPlayer {
         }
 
         if config.stream_mode {
-            for (opt, val) in [
-                ("terminal", "no"),
-                ("msg-level", "all=no"),
-                ("cache", "yes"),
-                ("demuxer-max-bytes", "64MiB"),
-                ("demuxer-max-back-bytes", "16MiB"),
-                ("demuxer-readahead-secs", "25"),
-                (
-                    "demuxer-lavf-o",
-                    "protocol_whitelist=https,tls,tcp,hls,crypto",
-                ),
-                (
-                    "stream-lavf-o",
-                    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
-                ),
-            ] {
+            for (opt, val) in STREAM_OPTIONS {
                 if let Err(err) = handle.set_option_string(opt, val) {
                     tracing::debug!(option = opt, error = %err, "optional stream mpv option skipped");
                 }

@@ -12,7 +12,6 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -22,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use frame_audio::OtherAudioMonitor;
 use frame_desktop_host::{
-    DesktopHost, DesktopHostConfig, FullscreenPauseScope, KillOnCloseJob, PausePolicy,
-    SurfaceCompositionHint, enable_per_monitor_dpi_awareness,
+    DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
+    WallpaperWindow, enable_per_monitor_dpi_awareness,
 };
 use frame_scene::{
     AppSettings, STREAM_MANIFEST_FILE, STREAM_TELEMETRY_PREFIX, StreamManifest, StreamTelemetry,
@@ -37,7 +36,6 @@ use serde_json::Value;
 
 use crate::{build_pause_policy, has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
@@ -156,11 +154,17 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
 
     // Direct streaming strictly requires libmpv (WebView2 cannot play split DASH / YouTube HLS).
     let mpv_lib = MpvLibrary::load(mpv_dll).map_err(|_| {
+        #[cfg(target_os = "linux")]
+        return "Direct YouTube streaming requires libmpv.so.2 (not found). Install libmpv2, or use Download & Save instead.".to_string();
+        #[cfg(windows)]
         "Direct YouTube streaming requires libmpv-2.dll (not found). Install a release build with libmpv-2.dll, or use Download & Save instead.".to_string()
     })?;
 
     // Check yt-dlp up front with a clear message.
     let ytdlp_path = find_external_ytdlp().ok_or_else(|| {
+        #[cfg(target_os = "linux")]
+        return "yt-dlp is not installed. Install it with pipx or your package manager, or set FRAME_YTDLP_PATH.".to_string();
+        #[cfg(windows)]
         "yt-dlp is not installed. Install it externally (for example: `winget install yt-dlp.yt-dlp`), or set FRAME_YTDLP_PATH.".to_string()
     })?;
 
@@ -254,8 +258,7 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         if !is_audio_owner {
             cfg.muted = true;
         }
-        let player = VideoPlayer::attach_to_hwnd(&mpv_lib, win.hwnd_isize(), cfg)
-            .map_err(|e| e.to_string())?;
+        let player = attach_player(&mpv_lib, win, cfg)?;
         if let Some(ref ua) = resolved.user_agent {
             let _ = player.set_user_agent(ua);
         }
@@ -317,6 +320,11 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                 players.remove(removed);
                 pending_audio.remove(removed);
             }
+            for updated in &events.topology_diff.updated {
+                if let Some(player) = players.get(&updated.device_name) {
+                    player.resize(updated.bounds.width(), updated.bounds.height());
+                }
+            }
             for added in &events.topology_diff.added {
                 if let Some(win) = host
                     .windows()
@@ -325,8 +333,7 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                 {
                     let mut cfg = player_cfg.clone();
                     cfg.muted = true; // Additional hot-plugged monitor stays muted to avoid echo.
-                    let player = VideoPlayer::attach_to_hwnd(&mpv_lib, win.hwnd_isize(), cfg)
-                        .map_err(|e| e.to_string())?;
+                    let player = attach_player(&mpv_lib, win, cfg)?;
                     if let Some(ref ua) = resolved.user_agent {
                         let _ = player.set_user_agent(ua);
                     }
@@ -604,6 +611,84 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn attach_player(
+    lib: &Arc<MpvLibrary>,
+    window: &WallpaperWindow,
+    config: VideoPlayerConfig,
+) -> Result<VideoPlayer, String> {
+    let bounds = window.monitor().bounds;
+    VideoPlayer::attach_to_window(lib, window, bounds.width(), bounds.height(), config)
+        .map_err(|e| e.to_string())
+}
+
+/// Ends `yt-dlp` together with everything it started.
+#[cfg(windows)]
+mod process_tree {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
+
+    use frame_desktop_host::KillOnCloseJob;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    pub(super) fn isolate(cmd: &mut Command) {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    /// Kills the process tree on drop.
+    pub(super) struct Guard {
+        _job: Option<KillOnCloseJob>,
+    }
+
+    impl Guard {
+        pub(super) fn new(child: &Child) -> Self {
+            let job = KillOnCloseJob::create().ok();
+            if let Some(ref j) = job {
+                let _ = j.assign_child(child);
+            }
+            Self { _job: job }
+        }
+    }
+}
+
+/// Ends `yt-dlp` together with everything it started.
+#[cfg(target_os = "linux")]
+mod process_tree {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+
+    use rustix::process::{Pid, Signal, kill_process_group, set_parent_process_death_signal};
+
+    pub(super) fn isolate(cmd: &mut Command) {
+        cmd.process_group(0);
+        // SAFETY: The closure only makes one `prctl` call, which is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| Ok(set_parent_process_death_signal(Some(Signal::KILL))?));
+        }
+    }
+
+    /// Kills the process group on drop.
+    pub(super) struct Guard {
+        group: Option<Pid>,
+    }
+
+    impl Guard {
+        pub(super) fn new(child: &Child) -> Self {
+            Self {
+                group: Pid::from_raw(child.id() as i32),
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(group) = self.group {
+                let _ = kill_process_group(group, Signal::KILL);
+            }
+        }
+    }
+}
+
 fn next_retry_delay_secs(attempt_1_based: usize) -> Option<u64> {
     if attempt_1_based == 0 {
         return RETRY_BACKOFF_SECS.first().copied();
@@ -628,8 +713,8 @@ fn resolve_stream_url(
     let format_sort = format!("res:{},fps", quality.max_height());
 
     let mut cmd = Command::new(ytdlp_path);
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
+    process_tree::isolate(&mut cmd);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_remove("PYTHONPATH")
@@ -664,10 +749,7 @@ fn resolve_stream_url(
         kind: ResolveErrorKind::Terminal,
         message: format!("Failed to start yt-dlp: {e}"),
     })?;
-    let job = KillOnCloseJob::create().ok();
-    if let Some(ref j) = job {
-        let _ = j.assign_child(&child);
-    }
+    let job = process_tree::Guard::new(&child);
 
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();

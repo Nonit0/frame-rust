@@ -230,9 +230,7 @@ fn linux_headless_reports_unsupported_and_invalid_commands() {
         "test-gdi-embed",
         "bench-wgpu-24h2",
         "bench-video",
-        "run-web",
         "test-web-shim",
-        "probe-audio",
         "run-app",
     ] {
         assert!(unsupported_help.contains(unsupported));

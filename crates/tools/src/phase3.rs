@@ -2,6 +2,7 @@
 //! and `test-web-shim` (live WebView2 + WE JS API verification on synthetic 24H2 host).
 
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -17,9 +18,11 @@ use frame_desktop_host::{
     enable_per_monitor_dpi_awareness,
 };
 use frame_scene::WallpaperType;
+#[cfg(windows)]
+use frame_web::WebIpcMessage;
 use frame_web::{
-    MediaPlaybackState, MediaPropertiesEvent, MediaTimelineEvent, WebIpcMessage,
-    WebWallpaperConfig, WebWallpaperView, resolve_web_wallpaper_input,
+    MediaPlaybackState, MediaPropertiesEvent, MediaTimelineEvent, WebWallpaperConfig,
+    WebWallpaperView, resolve_web_wallpaper_input,
 };
 
 use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, parse_u64_flag};
@@ -114,7 +117,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     let mut host = DesktopHost::new(DesktopHostConfig {
         composition_hint,
         pause_policy,
-        enable_raw_mouse_input: false,
+        enable_raw_mouse_input: cfg!(target_os = "linux"),
         synthetic_host: synthetic,
         target_monitor: parse_str_flag(flag_args, "--monitor").map(str::to_string),
         start_hidden: ready_event.is_some(),
@@ -192,8 +195,39 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Sleeps until something happens or `timeout_ms` passed.
+#[cfg(windows)]
+fn wait_for_events(host: &DesktopHost, timeout_ms: u32) {
+    host.wait_for_events(timeout_ms);
+}
+
+/// Sleeps in the GTK main loop, which draws the pages. Desktop events wait for the next poll.
+#[cfg(target_os = "linux")]
+fn wait_for_events(_host: &DesktopHost, timeout_ms: u32) {
+    frame_web::run_events_for(Duration::from_millis(u64::from(timeout_ms)));
+}
+
+/// Primary button state of this tick: `(held, pressed since the last tick)`.
+#[cfg(windows)]
+fn left_button(_host: &DesktopHost, _was_held: bool) -> (bool, bool) {
+    frame_desktop_host::poll_left_mouse_button()
+}
+
+/// Primary button state of this tick: `(held, pressed since the last tick)`.
+#[cfg(target_os = "linux")]
+fn left_button(host: &DesktopHost, was_held: bool) -> (bool, bool) {
+    let (presses, releases) = host.take_raw_left_button_events();
+    let held = if presses == releases {
+        was_held
+    } else {
+        presses > releases
+    };
+    (held, presses > 0)
+}
+
 /// Live WebView2 smoke test on `Synthetic24h2Host` verifying `https://frame.localhost/`,
 /// preload shim injection, `domReady` IPC, audio/media/property dispatch, and clean teardown.
+#[cfg(windows)]
 pub fn cmd_test_web_shim(args: &[String]) -> Result<(), String> {
     let seconds = parse_u64_flag(args, "--seconds", 3);
     let tmp = std::env::temp_dir().join("frame_rust_web_shim_smoke");
@@ -497,7 +531,7 @@ fn run_web_event_loop(
                     }
                     frame_desktop_host::trim_process_tree_working_sets();
                 }
-                host.wait_for_events(500);
+                wait_for_events(host, 500);
                 next_tick = Instant::now();
                 continue;
             }
@@ -514,7 +548,7 @@ fn run_web_event_loop(
             }
             let wait_ms = (next_tick - now).as_millis().min(250) as u32;
             if wait_ms > 0 {
-                host.wait_for_events(wait_ms);
+                wait_for_events(host, wait_ms);
             } else {
                 std::thread::yield_now();
             }
@@ -528,15 +562,15 @@ fn run_web_event_loop(
         };
         next_tick = (next_tick + active_tick).max(now);
 
+        #[cfg(windows)]
         let mut repin_behind_icons = false;
+        let (lbutton_down, lbutton_pressed) = left_button(host, prev_lbutton_down);
         if let Some(cursor) = host.sample_cursor_now()
             && let Some(view) = views.get(&cursor.monitor_device)
             && !view.is_paused()
         {
-            let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
-            let pressed_down = cursor.over_desktop
-                && ((lbutton_down && !prev_lbutton_down)
-                    || (!prev_lbutton_down && lbutton_pressed));
+            let pressed_down =
+                cursor.over_desktop && !prev_lbutton_down && (lbutton_down || lbutton_pressed);
             let quick_tap = pressed_down && !lbutton_down;
             let released_up = !lbutton_down && prev_lbutton_down;
 
@@ -547,7 +581,10 @@ fn run_web_event_loop(
                     view.forward_mouse_move_with_buttons(cursor.local_px.0, cursor.local_px.1, 0);
                 active_drag_monitor = Some(cursor.monitor_device.clone());
                 let _ = view.forward_mouse_button(cursor.local_px.0, cursor.local_px.1, true);
-                repin_behind_icons = true;
+                #[cfg(windows)]
+                {
+                    repin_behind_icons = true;
+                }
                 if quick_tap {
                     active_drag_monitor = None;
                     let _ = view.forward_mouse_button(cursor.local_px.0, cursor.local_px.1, false);
@@ -593,12 +630,12 @@ fn run_web_event_loop(
             }
             prev_lbutton_down = lbutton_down;
         } else {
-            let (lbutton_down, _) = frame_desktop_host::poll_left_mouse_button();
             if !lbutton_down {
                 active_drag_monitor = None;
             }
             prev_lbutton_down = lbutton_down;
         }
+        #[cfg(windows)]
         if repin_behind_icons {
             host.ensure_behind_icons();
         }

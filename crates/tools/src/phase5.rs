@@ -579,25 +579,16 @@ use {
     cmd_run_app as run_app, phase3::cmd_run_web as run_web,
 };
 
+#[cfg(target_os = "linux")]
+use crate::{
+    music::cmd_run_music as run_music, phase3::cmd_run_web as run_web,
+    stream::cmd_run_stream as run_stream,
+};
+
 /// Windows executables cannot be embedded behind a Linux desktop.
 #[cfg(target_os = "linux")]
 fn run_app(_args: &[String]) -> Result<(), String> {
     Err("application wallpapers are Windows programs (.exe) and cannot run on Linux".into())
-}
-
-#[cfg(target_os = "linux")]
-fn run_web(_args: &[String]) -> Result<(), String> {
-    Err("web wallpapers are not supported on Linux yet".into())
-}
-
-#[cfg(target_os = "linux")]
-fn run_stream(_args: &[String]) -> Result<(), String> {
-    Err("YouTube stream wallpapers are not supported on Linux yet".into())
-}
-
-#[cfg(target_os = "linux")]
-fn run_music(_args: &[String]) -> Result<(), String> {
-    Err("music wallpapers are not supported on Linux yet".into())
 }
 
 #[cfg(any(windows, target_os = "linux"))]
