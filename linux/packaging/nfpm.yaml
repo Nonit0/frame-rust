@@ -69,8 +69,9 @@ overrides:
       - libwayland-client.so.0()(64bit)
       - libEGL.so.1()(64bit)
       - libvulkan.so.1()(64bit)
-    recommends:
+      # Fedora skips it as a recommendation, and without it no video plays.
       - libmpv.so.2()(64bit)
+    recommends:
       - libgtk-layer-shell.so.0()(64bit)
     suggests:
       - yt-dlp
