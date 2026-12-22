@@ -105,6 +105,8 @@ export default class FrameRustWallpaper extends Extension {
         this._connect(Main.layoutManager, 'monitors-changed', () => this._onMonitorsChanged());
         if (this._useDesktopType)
             this._connect(global.display, 'restacked', () => this._scheduleLower());
+        else
+            this._connect(global.display, 'restacked', () => this._raiseInBackgroundGroup());
         // Windows that exist already (extension enabled after the worker started, or re-enabled
         // after the lock screen).
         for (const actor of global.get_window_actors())
@@ -561,6 +563,17 @@ export default class FrameRustWallpaper extends Extension {
 
     _adoptedDesktopStates() {
         return this._adoptedStates().filter(st => st.desktopType);
+    }
+
+    // GNOME 46 path. Whenever windows are restacked, Mutter moves the actor of every window to the
+    // bottom of its parent, which puts ours below the default background: move them back up.
+    _raiseInBackgroundGroup() {
+        const group = Main.layoutManager._backgroundGroup;
+        for (const st of this._adoptedStates()) {
+            const actor = st.w.get_compositor_private();
+            if (group && actor?.get_parent() === group)
+                group.set_child_above_sibling(actor, null);
+        }
     }
 
     // Keep our window below other (foreign) desktop-type windows, e.g. a desktop icons extension.
