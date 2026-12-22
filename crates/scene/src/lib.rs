@@ -2,6 +2,7 @@
 //! particle systems, puppet rigs, and Steam library resolution.
 
 pub mod config;
+mod data_dir;
 pub mod flex;
 pub mod jsonc;
 pub mod library;
@@ -22,6 +23,7 @@ pub use config::{
     SETTINGS_SCHEMA_VERSION, WallpaperAudioOverride, WallpaperDisplayOverride,
     normalize_wallpaper_key,
 };
+pub use data_dir::local_data_dir;
 pub use library::{
     LibraryScanResult, WallpaperLibraryEntry, WallpaperSource, is_single_wallpaper_project_dir,
     is_supported_media_wallpaper_file, scan_wallpaper_library,
