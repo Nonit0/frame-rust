@@ -18,13 +18,14 @@ use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
     RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle, WindowHandle,
 };
-use smithay_client_toolkit::compositor::CompositorHandler;
+use smithay_client_toolkit::compositor::{CompositorHandler, Region};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
 use smithay_client_toolkit::shell::xdg::window::{
     Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
 use smithay_client_toolkit::{delegate_compositor, delegate_xdg_shell, delegate_xdg_window};
+use wayland_client::backend::ObjectId;
 use wayland_client::protocol::wl_output;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
@@ -242,6 +243,12 @@ impl WaylandWindow {
             }
         };
         let surface = window.wl_surface();
+        // Clicks reach the desktop behind until a wallpaper asks for them (`accept_input`). The
+        // compositor copies the empty region, so it can be destroyed immediately.
+        let region = Region::new(&state.compositor_state).map_err(|err| {
+            DesktopHostError::Wayland(format!("cannot create input region: {err}"))
+        })?;
+        surface.set_input_region(Some(region.wl_region()));
         state.register_window(surface.id(), &shared);
 
         let viewport = state
@@ -293,6 +300,16 @@ impl WaylandWindow {
     pub fn local_rect(&self) -> PixelRect {
         let (width, height) = self.physical_size();
         PixelRect::new(0, 0, width as i32, height as i32)
+    }
+
+    /// Lets the surface receive the pointer. The renderer's next present applies it.
+    pub(crate) fn accept_input(&self) {
+        self.window.wl_surface().set_input_region(None);
+    }
+
+    /// Whether this window draws on `surface`.
+    pub(crate) fn owns_surface(&self, surface: &ObjectId) -> bool {
+        self.window.wl_surface().id() == *surface
     }
 
     /// Returns the scale in 1/120 units the swapchain is sized with.

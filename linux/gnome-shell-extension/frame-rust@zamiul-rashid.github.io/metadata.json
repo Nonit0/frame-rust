@@ -2,7 +2,7 @@
   "uuid": "frame-rust@zamiul-rashid.github.io",
   "name": "frame-rust wallpaper",
   "description": "Pins frame-rust live wallpaper windows behind the desktop on every monitor, hides them from Alt-Tab, the overview and the dash, and reports the cursor and monitor layout to the wallpaper worker over D-Bus.",
-  "shell-version": ["46", "47", "48", "49", "50"],
+  "shell-version": ["46", "47", "48", "49", "50", "51"],
   "session-modes": ["user", "unlock-dialog"],
   "url": "https://github.com/zamiul-rashid/frame-rust"
 }

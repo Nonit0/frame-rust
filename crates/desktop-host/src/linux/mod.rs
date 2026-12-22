@@ -1,7 +1,7 @@
 //! Linux desktop host: the Wayland and X11 counterpart of the Windows `DesktopHost` public API.
 //!
 //! [`DesktopHost`] picks the display server (`session.rs`) and forwards to the Wayland host
-//! (`host.rs`, `window.rs`, `monitor.rs`) or to the X11 host (`x11/`). [`WallpaperWindow`] wraps
+//! (`host.rs`, `window.rs`, `monitor.rs`, `pointer.rs`, `windows.rs`) or to the X11 host (`x11/`). [`WallpaperWindow`] wraps
 //! the window of either one (`wallpaper.rs`). Windows-only pieces that have no Linux
 //! meaning (the system tray, application wallpapers, the synthetic 24H2 host) remain
 //! **uninhabited** placeholders in `unsupported.rs`: a private `std::convert::Infallible` field,
@@ -11,15 +11,20 @@
 mod backend;
 mod gnome;
 mod host;
+mod kwin;
 mod layer_shell;
 mod monitor;
+mod pointer;
+mod power;
 mod process;
 mod session;
+mod toplevels;
 mod tray;
 mod unsupported;
 mod wallpaper;
 mod wayland;
 mod window;
+mod windows;
 mod x11;
 
 use std::ffi::c_void;
@@ -27,6 +32,8 @@ use std::fmt;
 
 use crate::{DesktopHostError, Result};
 
+pub use layer_shell::wallpaper_covers_desktop_icons;
+pub use pointer::poll_left_mouse_button;
 pub use process::{
     lower_process_priority_below_normal, lower_process_tree_priority_below_normal,
     signal_named_event, trim_process_tree_working_sets, trim_process_working_set,
@@ -35,7 +42,6 @@ pub use session::{DesktopHost, enumerate_monitors};
 pub use tray::SystemTrayIcon;
 pub use unsupported::{EmbeddedAppWallpaper, Synthetic24h2Host};
 pub use wallpaper::WallpaperWindow;
-pub use x11::poll_left_mouse_button;
 
 /// Embedding strategy a Linux desktop host can use to place wallpaper windows behind the shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

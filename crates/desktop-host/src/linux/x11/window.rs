@@ -171,7 +171,7 @@ impl X11Window {
         &self.monitor
     }
 
-    /// Makes the window visible, below the desktop icons.
+    /// Makes the window visible, once it is in its place.
     pub(super) fn reveal(&self, atoms: &Atoms) {
         let _ = self
             .host
@@ -179,12 +179,12 @@ impl X11Window {
         let _ = self.host.flush();
     }
 
-    /// Asks the window manager to put the window at the bottom of its layer.
+    /// Asks the window manager to put the window at the bottom or top of its layer.
     ///
     /// Mutter and Muffin ignore the request (and flag the window as urgent) while the active
     /// window was used more recently than this one, so `time`, the current server time, goes
     /// first. Once the window is mapped the property no longer affects focus.
-    pub(super) fn lower(&self, atoms: &Atoms, time: Option<u32>) {
+    pub(super) fn restack(&self, atoms: &Atoms, time: Option<u32>, mode: StackMode) {
         if let Some(time) = time {
             let _ = self.host.change_property32(
                 PropMode::REPLACE,
@@ -194,7 +194,7 @@ impl X11Window {
                 &[time],
             );
         }
-        let aux = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
+        let aux = ConfigureWindowAux::new().stack_mode(mode);
         let _ = self.host.configure_window(self.id, &aux);
         let _ = self.host.flush();
     }

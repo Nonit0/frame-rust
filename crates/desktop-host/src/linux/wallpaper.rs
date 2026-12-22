@@ -62,6 +62,14 @@ impl WallpaperWindow {
         }
     }
 
+    /// Returns the Wayland window, or `None` for an X11 one.
+    pub(crate) fn as_wayland(&self) -> Option<&WaylandWindow> {
+        match &self.0 {
+            Native::Wayland(window) => Some(window),
+            Native::X11(_) => None,
+        }
+    }
+
     /// Mutable variant of [`Self::as_x11`].
     pub(crate) fn as_x11_mut(&mut self) -> Option<&mut X11Window> {
         match &mut self.0 {

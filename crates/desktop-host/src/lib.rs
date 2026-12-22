@@ -77,7 +77,7 @@ pub use linux::{
     list_top_level_shell_windows, lower_process_priority_below_normal,
     lower_process_tree_priority_below_normal, poll_left_mouse_button, probe_and_prepare_desktop,
     refresh_desktop_surface, signal_named_event, trim_process_tree_working_sets,
-    trim_process_working_set,
+    trim_process_working_set, wallpaper_covers_desktop_icons,
 };
 
 #[cfg(any(windows, target_os = "linux"))]

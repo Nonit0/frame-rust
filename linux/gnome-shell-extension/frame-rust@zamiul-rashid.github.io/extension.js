@@ -2,8 +2,8 @@
 //
 // Pins frame-rust wallpaper windows (ordinary xdg toplevels with app id
 // `io.github.frame_rust.Wallpaper` and title `frame-rust-wallpaper@<connector>`) behind the
-// desktop, hides them from Alt-Tab / overview / dash, and exposes the cursor and the monitor
-// layout to the wallpaper worker over D-Bus (`io.github.frame_rust.Wallpaper1`).
+// desktop, hides them from Alt-Tab / overview / dash, and exposes the cursor, the monitor
+// layout and the windows covering the desktop to the wallpaper worker over D-Bus (`io.github.frame_rust.Wallpaper1`).
 //
 // Only windows owned by a process that called `Register()` on the D-Bus interface are adopted, and
 // the cursor and layout signals are sent (unicast) to registered workers only.
@@ -30,7 +30,7 @@ const APP_ID = 'io.github.frame_rust.Wallpaper';
 const TITLE_PREFIX = 'frame-rust-wallpaper@';
 const BUS_NAME = 'io.github.frame_rust.Wallpaper';
 const OBJECT_PATH = '/io/github/frame_rust/Wallpaper';
-const PROTOCOL_VERSION = 1;
+const PROTOCOL_VERSION = 2; // 2 added WindowsChanged
 const CURSOR_MIN_INTERVAL_US = 33333; // <= 30 Hz
 const INTERFACE_NAME = 'io.github.frame_rust.Wallpaper1';
 
@@ -45,6 +45,9 @@ const DBUS_XML = `<node>
       <arg type="i" name="x"/>
       <arg type="i" name="y"/>
       <arg type="i" name="monitor"/>
+    </signal>
+    <signal name="WindowsChanged">
+      <arg type="s" name="windows"/>
     </signal>
     <signal name="MonitorsChanged"/>
   </interface>
@@ -83,6 +86,8 @@ export default class FrameRustWallpaper extends Extension {
         this._cursorLast = 0;
         this._cursorPending = null;
         this._handlers = [];
+        this._windowsSource = 0;
+        this._windowsLast = null;
 
         if (!this._useDesktopType)
             this._installFallbackPatches();
@@ -91,6 +96,12 @@ export default class FrameRustWallpaper extends Extension {
 
         this._connect(global.display, 'window-created', (_d, w) => this._watch(w));
         this._connect(global.display, 'notify::focus-window', () => this._onFocusChanged());
+        for (const signal of ['notify::focus-window', 'in-fullscreen-changed', 'restacked'])
+            this._connect(global.display, signal, () => this._scheduleWindows());
+        for (const signal of ['size-changed', 'minimize', 'unminimize', 'map', 'destroy'])
+            this._connect(global.window_manager, signal, () => this._scheduleWindows());
+        this._connect(global.workspace_manager, 'active-workspace-changed',
+            () => this._scheduleWindows());
         this._connect(Main.layoutManager, 'monitors-changed', () => this._onMonitorsChanged());
         if (this._useDesktopType)
             this._connect(global.display, 'restacked', () => this._scheduleLower());
@@ -118,7 +129,7 @@ export default class FrameRustWallpaper extends Extension {
         for (const [, worker] of this._workers)
             Gio.bus_unwatch_name(worker.watchId);
         this._workers.clear();
-        for (const key of ['_lowerSource', '_focusSource', '_cursorTimer']) {
+        for (const key of ['_lowerSource', '_focusSource', '_cursorTimer', '_windowsSource']) {
             if (this[key])
                 GLib.source_remove(this[key]);
             this[key] = 0;
@@ -180,6 +191,9 @@ export default class FrameRustWallpaper extends Extension {
         // The worker registers before it maps its windows, but a window may already be waiting.
         for (const w of this._watched.keys())
             this._check(w);
+        // Tell the new worker what covers the desktop now.
+        this._windowsLast = null;
+        this._scheduleWindows();
     }
 
     _removeWorker(name) {
@@ -338,6 +352,46 @@ export default class FrameRustWallpaper extends Extension {
         const monitor = global.display.get_monitor_index_for_rect(
             new Mtk.Rectangle({x: ix, y: iy, width: 1, height: 1}));
         this._emit('CursorMoved', '(iii)', [ix, iy, monitor]);
+    }
+
+    // ---------------------------------------------------------------- covering windows
+
+    // Reports the windows that are active or cover a monitor, so the wallpaper can pause. One
+    // `<flags>\t<x>\t<y>\t<pid>\t<class>` line per window: `a` active, `m` maximized, `f` full
+    // screen, and the middle of the window. Coalesced, and sent only when something changed.
+    _scheduleWindows() {
+        if (this._windowsSource || this._workers.size === 0)
+            return;
+        this._windowsSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT_IDLE, 100, () => {
+            this._windowsSource = 0;
+            const text = this._describeWindows();
+            if (text !== this._windowsLast && !this._isLocked()) {
+                this._windowsLast = text;
+                this._emit('WindowsChanged', '(s)', [text]);
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _describeWindows() {
+        const workspace = global.workspace_manager.get_active_workspace();
+        const lines = [];
+        for (const actor of global.get_window_actors()) {
+            const w = actor.meta_window;
+            if (!w || w.minimized || isWallpaperWindow(w) || !w.located_on_workspace(workspace) ||
+                w.get_window_type() === Meta.WindowType.DESKTOP ||
+                w.get_window_type() === Meta.WindowType.DOCK)
+                continue;
+            const flags = (w.has_focus() ? 'a' : '') +
+                (w.is_fullscreen() ? 'f'
+                    : w.maximized_horizontally && w.maximized_vertically ? 'm' : '');
+            if (!flags)
+                continue;
+            const r = w.get_frame_rect();
+            lines.push([flags, Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2),
+                w.get_pid(), w.get_wm_class() ?? ''].join('\t'));
+        }
+        return lines.join('\n');
     }
 
     // ---------------------------------------------------------------- window watching

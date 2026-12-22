@@ -17,10 +17,14 @@ use smithay_client_toolkit::{delegate_output, delegate_registry, registry_handle
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_output;
+use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, EventQueue, QueueHandle};
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1;
 
+use super::pointer::PointerState;
+use super::toplevels::Toplevels;
 use super::window::WindowShared;
 use crate::{DesktopHostError, Result};
 
@@ -35,6 +39,13 @@ pub(crate) struct WaylandState {
     pub(crate) fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     /// `wp_viewporter`, when the compositor offers it.
     pub(crate) viewporter: Option<WpViewporter>,
+    /// Pointer over the wallpaper surfaces.
+    pub(crate) pointer: PointerState,
+    /// First seat, the source of [`Self::pointer`].
+    _seat: Option<WlSeat>,
+    /// Windows of the compositor, when it announces them.
+    pub(crate) toplevels: Toplevels,
+    toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
     /// Set whenever an output appeared, changed or vanished; cleared by the host.
     outputs_dirty: bool,
     /// Per-window shared state keyed by `wl_surface` id; entries die with their window.
@@ -50,6 +61,11 @@ impl WaylandState {
     /// Returns `true` when the compositor advertises `zwlr_layer_shell_v1` (backend selection).
     pub(crate) fn has_layer_shell(&self) -> bool {
         self.layer_shell.is_some()
+    }
+
+    /// Whether [`Self::toplevels`] is kept current by the compositor.
+    pub(crate) const fn has_toplevels(&self) -> bool {
+        self.toplevel_manager.is_some()
     }
 
     /// Returns whether any output changed since the last call, and clears the flag.
@@ -106,6 +122,10 @@ pub(crate) fn connect() -> Result<(Connection, EventQueue<WaylandState>, Wayland
         fractional_scale_manager,
         viewporter,
         layer_shell,
+        pointer: PointerState::default(),
+        _seat: globals.bind(&qh, 1..=5, ()).ok(),
+        toplevels: Toplevels::default(),
+        toplevel_manager: globals.bind(&qh, 1..=3, ()).ok(),
         outputs_dirty: false,
         windows: HashMap::new(),
     };

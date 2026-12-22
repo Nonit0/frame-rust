@@ -17,11 +17,13 @@ const POWER_INTERVAL: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Lock-screen services, by bus name, object path and interface. All of them offer `GetActive`
 /// and emit `ActiveChanged(b)`.
-const LOCKERS: [(&str, &str); 4] = [
+const LOCKERS: [(&str, &str); 5] = [
     ("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"),
     ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
     ("org.mate.ScreenSaver", "/org/mate/ScreenSaver"),
     ("org.xfce.ScreenSaver", "/org/xfce/ScreenSaver"),
+    // Plasma and others.
+    ("org.freedesktop.ScreenSaver", "/ScreenSaver"),
 ];
 
 #[derive(Debug, Default)]
@@ -32,7 +34,7 @@ struct Shared {
 }
 
 /// Follows battery and lock state until dropped.
-pub(super) struct PowerMonitor {
+pub(crate) struct PowerMonitor {
     shared: Arc<Shared>,
     session: Option<Connection>,
     /// Dropping it ends the battery thread at once.
@@ -41,7 +43,7 @@ pub(super) struct PowerMonitor {
 
 impl PowerMonitor {
     /// Starts following. A missing session bus only disables lock detection.
-    pub(super) fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let shared = Arc::new(Shared::default());
         let (stop, stopped) = mpsc::channel::<()>();
         let battery = Arc::clone(&shared);
@@ -75,17 +77,17 @@ impl PowerMonitor {
     }
 
     /// Whether the screen is locked.
-    pub(super) fn locked(&self) -> bool {
+    pub(crate) fn locked(&self) -> bool {
         self.shared.locked.load(Ordering::Relaxed)
     }
 
     /// Whether the computer runs on its battery.
-    pub(super) fn on_battery(&self) -> bool {
+    pub(crate) fn on_battery(&self) -> bool {
         self.shared.on_battery.load(Ordering::Relaxed)
     }
 
     /// Whether the power-saver profile is active while on battery.
-    pub(super) fn battery_saver(&self) -> bool {
+    pub(crate) fn battery_saver(&self) -> bool {
         self.shared.battery_saver.load(Ordering::Relaxed)
     }
 }

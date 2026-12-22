@@ -2,6 +2,6 @@
   "uuid": "frame-rust-test-helper@local",
   "name": "frame-rust test helper (test only)",
   "description": "Screenshot, window list, monitor layout and extension toggles for the isolated headless test shell. Never ship.",
-  "shell-version": ["46", "47", "48", "49", "50"],
+  "shell-version": ["46", "47", "48", "49", "50", "51"],
   "session-modes": ["user", "unlock-dialog"]
 }

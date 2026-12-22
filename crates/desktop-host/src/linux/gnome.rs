@@ -23,16 +23,20 @@ use zbus::blocking::{Connection, Proxy};
 use zbus::names::BusName;
 
 use super::backend::{BackendKind, BackendMonitor, LogicalRect, ShellBackend};
+use super::windows::{WindowReport, parse_report};
 use crate::{CursorSnapshot, DesktopHostError, MonitorInfo, Result};
 
 /// Well-known bus name owned by the extension.
 const BUS_NAME: &str = "io.github.frame_rust.Wallpaper";
 /// Object path of the extension's service object.
 const OBJECT_PATH: &str = "/io/github/frame_rust/Wallpaper";
-/// Interface carrying `Version`, `Register`, `GetMonitors`, `CursorMoved` and `MonitorsChanged`.
+/// Interface carrying `Version`, `Register`, `GetMonitors`, `CursorMoved`, `WindowsChanged`
+/// and `MonitorsChanged`.
 const INTERFACE: &str = "io.github.frame_rust.Wallpaper1";
-/// Protocol version this client speaks.
-const PROTOCOL_VERSION: u32 = 1;
+/// Oldest protocol version this client accepts; version 2 added `WindowsChanged`.
+const MIN_PROTOCOL_VERSION: u32 = 1;
+/// Newest protocol version this client speaks.
+const PROTOCOL_VERSION: u32 = 2;
 
 /// A monitor's physical description paired with its logical stage rectangle.
 ///
@@ -148,11 +152,15 @@ pub(crate) fn cursor_snapshot_from_signal(
 /// Latest `(x, y, monitor_index)` written by the signal thread.
 type CursorSlot = Arc<Mutex<Option<(i32, i32, i32)>>>;
 
+/// Latest window report, `None` until the extension sent one.
+type WindowsSlot = Arc<Mutex<Option<Vec<WindowReport>>>>;
+
 /// Client of the GNOME Shell extension; see the module docs.
 ///
 /// Dropping it closes the bus connection, which ends the signal thread, and joins that thread.
 pub(crate) struct GnomeShellBackend {
     cursor: CursorSlot,
+    windows: WindowsSlot,
     layout_changed: Arc<AtomicBool>,
     connection: Connection,
     proxy: Proxy<'static>,
@@ -180,6 +188,13 @@ impl ShellBackend for GnomeShellBackend {
 
     fn latest_cursor(&self) -> Option<(i32, i32, i32)> {
         *self.cursor.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn windows(&self) -> Option<Vec<WindowReport>> {
+        self.windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -253,7 +268,7 @@ fn register_with_extension(connection: &Connection) -> std::result::Result<(), S
     let version: u32 = proxy
         .get_property("Version")
         .map_err(|err| err.to_string())?;
-    if version != PROTOCOL_VERSION {
+    if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) {
         return Err(format!(
             "extension protocol version {version}, expected {PROTOCOL_VERSION}"
         ));
@@ -271,14 +286,14 @@ fn missing(reason: &dyn std::fmt::Display) -> DesktopHostError {
 
 /// Connects to the extension on the session bus.
 ///
-/// Checks that [`BUS_NAME`] has an owner and that its `Version` property equals 1, subscribes to
+/// Checks that [`BUS_NAME`] has an owner and that its `Version` property is supported, subscribes to
 /// the extension's signals, then calls `Register()` on the same connection (subscribing first, so
 /// no early unicast report is lost) and starts the thread that stores the latest cursor report.
 ///
 /// # Errors
 ///
 /// [`DesktopHostError::GnomeExtensionMissing`] when the session bus is unreachable, the name has
-/// no owner, `Version` differs from 1, or `Register()` fails.
+/// no owner, `Version` is not supported, or `Register()` fails.
 pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
     let connection = Connection::session().map_err(|err| missing(&err))?;
     let bus_name = BusName::try_from(BUS_NAME).map_err(|err| missing(&err))?;
@@ -291,7 +306,7 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
     let proxy =
         Proxy::new(&connection, BUS_NAME, OBJECT_PATH, INTERFACE).map_err(|err| missing(&err))?;
     let version: u32 = proxy.get_property("Version").map_err(|err| missing(&err))?;
-    if version != PROTOCOL_VERSION {
+    if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) {
         return Err(missing(&format!(
             "extension protocol version {version}, expected {PROTOCOL_VERSION}"
         )));
@@ -304,9 +319,11 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
     let layout_changed = Arc::new(AtomicBool::new(false));
 
     let cursor: CursorSlot = Arc::new(Mutex::new(None));
+    let windows: WindowsSlot = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
     let worker = {
         let cursor = Arc::clone(&cursor);
+        let windows = Arc::clone(&windows);
         let layout_changed = Arc::clone(&layout_changed);
         let stop = Arc::clone(&stop);
         std::thread::Builder::new()
@@ -328,6 +345,12 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
                                     error = %err,
                                     "ignoring a malformed CursorMoved signal"
                                 ),
+                            }
+                        }
+                        Some("WindowsChanged") => {
+                            if let Ok(text) = message.body().deserialize::<String>() {
+                                *windows.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(parse_report(&text));
                             }
                         }
                         Some("MonitorsChanged") => layout_changed.store(true, Ordering::Release),
@@ -373,6 +396,7 @@ pub(crate) fn connect_gnome_backend() -> Result<GnomeShellBackend> {
     };
     Ok(GnomeShellBackend {
         cursor,
+        windows,
         layout_changed,
         connection,
         proxy,

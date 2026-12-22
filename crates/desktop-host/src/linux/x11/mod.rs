@@ -9,11 +9,9 @@
 //! - `window.rs`: the per-monitor window and its raw handles for Vulkan and EGL.
 //! - `host.rs`: monitors, stacking, cursor and events.
 //! - `pause.rs`: what the other windows are doing (full screen, maximized, active program).
-//! - `power.rs`: battery, power saver and lock screen.
 
 mod host;
 mod pause;
-mod power;
 mod window;
 
 use x11rb::connection::Connection;
@@ -22,7 +20,6 @@ use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
 
 pub(crate) use host::X11Host;
-pub use host::poll_left_mouse_button;
 pub(crate) use window::X11Window;
 
 use crate::{DEFAULT_DPI, DesktopHostError, MonitorInfo, PixelRect, Result};

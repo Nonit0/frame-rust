@@ -9,8 +9,9 @@
 //! was closed or the connection died. [`WaylandHost::wait_for_events`] waits in short sleeps with
 //! non-blocking reads, never blocking on the shared socket, so it cannot starve the Vulkan
 //! presenter that reads the same `wl_display`.
-//! Wallpaper clicks are ignored (design D10) and every monitor is always [`PauseReason::Active`].
+//! Pause states come from `windows.rs` and `power.rs`, clicks from `pointer.rs`.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
@@ -21,13 +22,16 @@ use wayland_client::{Connection, EventQueue};
 
 use super::backend::{BackendKind, ShellBackend, create_backend, select_backend};
 use super::gnome::{StageMonitor, apply_primary, cursor_snapshot_from_signal, stage_monitors};
+use super::kwin::KwinWindows;
 use super::monitor::monitors_from_state;
+use super::power::PowerMonitor;
 use super::wallpaper::WallpaperWindow;
 use super::wayland::{self, WaylandState};
+use super::windows::{WindowReport, pause_signals};
 use super::{DesktopEmbedTarget, DesktopHierarchySnapshot, EmbeddingMode, NativeWindowHandle};
 use crate::{
     CursorSnapshot, DesktopHostConfig, DesktopHostError, HostFrameEvents, MonitorInfo,
-    MonitorTopologyDiff, PauseReason, Result,
+    MonitorTopologyDiff, PauseReason, Result, evaluate_app_rule_mute, evaluate_pause_states,
 };
 
 /// How long startup (and window re-creation) waits for the first Wayland configure of each window.
@@ -52,6 +56,12 @@ pub struct WaylandHost {
     last_cursor: Option<CursorSnapshot>,
     last_cursor_report: Option<(i32, i32, i32)>,
     pause_states: Arc<HashMap<String, PauseReason>>,
+    app_rule_mute: bool,
+    power: PowerMonitor,
+    /// Window list of KWin, which has no protocol for it.
+    kwin: Option<KwinWindows>,
+    /// Whether the windows receive the pointer.
+    accepts_input: Cell<bool>,
     connection_dead: bool,
     backend: Box<dyn ShellBackend>,
     // The Wayland objects come last so they are dropped after the windows.
@@ -119,7 +129,16 @@ impl WaylandHost {
             insert_after_hwnd: None,
             snapshot: DesktopHierarchySnapshot::new(describe(kind)),
         };
-        Ok(Self {
+        let kwin = needs_kwin_script(kind, &state)
+            .then(KwinWindows::start)
+            .and_then(|started| {
+                started
+                    .inspect_err(|err| {
+                        tracing::warn!(error = %err, "wallpapers will not pause behind windows");
+                    })
+                    .ok()
+            });
+        let mut host = Self {
             config,
             target,
             windows,
@@ -130,12 +149,21 @@ impl WaylandHost {
             closed_outputs: HashSet::new(),
             last_cursor: None,
             last_cursor_report: None,
+            app_rule_mute: false,
+            power: PowerMonitor::start(),
+            kwin,
+            accepts_input: Cell::new(false),
             connection_dead: false,
             backend,
             queue,
             state,
             conn,
-        })
+        };
+        if host.config.enable_raw_mouse_input {
+            host.accept_input();
+        }
+        host.sample_pause();
+        Ok(host)
     }
 
     /// Returns the slice of active per-monitor wallpaper windows.
@@ -153,7 +181,7 @@ impl WaylandHost {
         &self.target
     }
 
-    /// Returns the per-monitor pause states (always `Active` in this slice).
+    /// Returns the per-monitor pause states.
     #[must_use]
     pub fn pause_states(&self) -> &HashMap<String, PauseReason> {
         &self.pause_states
@@ -171,15 +199,51 @@ impl WaylandHost {
         self.last_cursor.as_ref()
     }
 
-    /// Returns `Ok(())`: cursor reports need no registration on Linux.
+    /// Lets the wallpaper windows receive the pointer while nothing covers them.
     pub fn enable_raw_mouse_input_now(&self) -> Result<()> {
+        self.accept_input();
         Ok(())
     }
 
-    /// Returns `(0, 0)`: wallpaper clicks are ignored on Linux, as on Windows' desktop.
+    /// Returns the primary-button `(presses, releases)` on the wallpaper since the last call.
     #[must_use]
     pub fn take_raw_left_button_events(&self) -> (u32, u32) {
-        (0, 0)
+        self.state.pointer.take_buttons()
+    }
+
+    fn accept_input(&self) {
+        self.accepts_input.set(true);
+        for window in self.windows.iter().filter_map(WallpaperWindow::as_wayland) {
+            window.accept_input();
+        }
+    }
+
+    /// Lists the windows from whichever source this compositor has, or none.
+    fn covering_windows(&self) -> Vec<WindowReport> {
+        if self.state.has_toplevels() {
+            self.state.toplevels.report(self.state.output_state())
+        } else if let Some(kwin) = &self.kwin {
+            kwin.report()
+        } else {
+            self.backend.windows().unwrap_or_default()
+        }
+    }
+
+    fn sample_pause(&mut self) {
+        let policy = &self.config.pause_policy;
+        let mut signals = pause_signals(&self.covering_windows(), &self.monitors_cache);
+        signals.session_locked = self.power.locked();
+        signals.on_battery_power = self.power.on_battery();
+        signals.battery_saver_active = self.power.battery_saver();
+        self.app_rule_mute = evaluate_app_rule_mute(&signals, policy);
+        let states: HashMap<String, PauseReason> =
+            evaluate_pause_states(&self.monitors_cache, &signals, policy)
+                .into_iter()
+                .collect();
+        if states != *self.pause_states {
+            tracing::debug!(?states, "pause states changed");
+            self.pause_states = Arc::new(states);
+        }
     }
 
     /// Waits up to `timeout_ms` for Wayland events, returning early once events are queued.
@@ -223,15 +287,14 @@ impl WaylandHost {
     /// reflects the configured physical size. A window whose configured physical size changed
     /// (a new compositor configure or preferred scale, not necessarily an output change) is
     /// reported in `topology_diff.updated` with its synced [`MonitorInfo`], so renderers can
-    /// resize; the host's output-derived monitor cache is not affected. The `check_pause_now`
-    /// flag is ignored: pause states are constant.
+    /// resize; the host's output-derived monitor cache is not affected. Pause states are
+    /// evaluated again when `check_pause_now` is set or the monitors changed.
     ///
     /// # Errors
     ///
     /// Window creation for a newly connected output can fail; a dead connection is reported as
     /// `quit_requested` instead.
     pub fn poll_events(&mut self, check_pause_now: bool) -> Result<HostFrameEvents> {
-        let _ = check_pause_now;
         // Windows retired by the previous poll: the caller has had a full frame to drop them.
         self.retired.clear();
         if !self.connection_dead
@@ -272,8 +335,12 @@ impl WaylandHost {
             self.retire_closed_layers(&mut out.topology_diff);
         }
         merge_resized(&mut out.topology_diff, resized);
+        if check_pause_now || !out.topology_diff.is_empty() {
+            self.sample_pause();
+        }
         out.cursor = self.refresh_cursor();
         out.pause_states = Arc::clone(&self.pause_states);
+        out.app_rule_mute = self.app_rule_mute;
         out.quit_requested = quit_requested(
             self.windows.iter().map(WallpaperWindow::close_requested),
             self.connection_dead,
@@ -352,6 +419,9 @@ impl WaylandHost {
             for window in &mut self.windows {
                 window.sync();
             }
+            if self.accepts_input.get() {
+                self.accept_input();
+            }
             self.pause_states = Arc::new(active_pause_states(&current));
         }
         if !diff.is_empty() || layout_changed {
@@ -397,12 +467,38 @@ impl WaylandHost {
 
     /// Projects the backend's latest cursor report; returns the snapshot only when it changed.
     fn refresh_cursor(&mut self) -> Option<CursorSnapshot> {
-        let report = self.backend.latest_cursor()?;
+        let Some(report) = self.backend.latest_cursor() else {
+            return self.refresh_cursor_from_surface();
+        };
         if self.last_cursor_report == Some(report) {
             return None;
         }
         self.last_cursor_report = Some(report);
         let snapshot = cursor_snapshot_from_signal(report.0, report.1, report.2, &self.stage)?;
+        self.last_cursor = Some(snapshot.clone());
+        Some(snapshot)
+    }
+
+    /// Reads the pointer from the wallpaper surface under it. Over other windows the last position
+    /// stays, marked as not over the desktop.
+    fn refresh_cursor_from_surface(&mut self) -> Option<CursorSnapshot> {
+        let snapshot = match self.state.pointer.over() {
+            Some((surface, x, y)) => {
+                let window = self
+                    .windows
+                    .iter()
+                    .filter_map(WallpaperWindow::as_wayland)
+                    .find(|window| window.owns_surface(surface))?;
+                surface_cursor(window.monitor(), window.logical_size(), (*x, *y))
+            }
+            None => CursorSnapshot {
+                over_desktop: false,
+                ..self.last_cursor.clone()?
+            },
+        };
+        if self.last_cursor.as_ref() == Some(&snapshot) {
+            return None;
+        }
         self.last_cursor = Some(snapshot.clone());
         Some(snapshot)
     }
@@ -415,6 +511,38 @@ impl Drop for WaylandHost {
         self.windows.clear();
         self.retired.clear();
         let _ = self.conn.flush();
+    }
+}
+
+/// KWin announces its windows to scripts only.
+fn needs_kwin_script(kind: BackendKind, state: &WaylandState) -> bool {
+    kind == BackendKind::WlrLayerShell
+        && !state.has_toplevels()
+        && super::layer_shell::desktop_is_kde()
+}
+
+/// Converts a logical position on the wallpaper of `monitor` into a [`CursorSnapshot`].
+fn surface_cursor(monitor: &MonitorInfo, logical: (u32, u32), at: (f64, f64)) -> CursorSnapshot {
+    let axis = |at: f64, extent: u32| (at / f64::from(extent.max(1))).clamp(0.0, 1.0) as f32;
+    let normalized = (axis(at.0, logical.0), axis(at.1, logical.1));
+    let local = |norm: f32, physical: u32| {
+        (norm * physical as f32)
+            .round()
+            .min(physical.saturating_sub(1) as f32) as i32
+    };
+    let local_px = (
+        local(normalized.0, monitor.bounds.width()),
+        local(normalized.1, monitor.bounds.height()),
+    );
+    CursorSnapshot {
+        monitor_device: monitor.device_name.clone(),
+        screen_xy: (
+            monitor.bounds.left + local_px.0,
+            monitor.bounds.top + local_px.1,
+        ),
+        local_px,
+        normalized_xy: normalized,
+        over_desktop: true,
     }
 }
 

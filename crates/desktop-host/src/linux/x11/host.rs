@@ -4,7 +4,6 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -14,14 +13,16 @@ use x11rb::protocol::dpms::{self, ConnectionExt as _};
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, KeyButMask, Window,
+    AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, KeyButMask, StackMode,
+    Window,
 };
 use x11rb::rust_connection::RustConnection;
 
 use super::pause::sample_windows;
-use super::power::PowerMonitor;
 use super::window::{HelperWindow, RenderConnection, WALLPAPER_CLASS, X11Window, server_time};
 use super::{Atoms, connect, monitors, read_atoms, read_u32s, x11_err};
+use crate::linux::pointer::{left_pressed, set_left_held};
+use crate::linux::power::PowerMonitor;
 use crate::linux::{
     DesktopEmbedTarget, DesktopHierarchySnapshot, EmbeddingMode, NativeWindowHandle,
     WallpaperWindow,
@@ -31,6 +32,9 @@ use crate::{
     MonitorTopologyDiff, PauseReason, PixelRect, Result, evaluate_app_rule_mute,
     evaluate_pause_states, project_cursor_to_monitors,
 };
+
+/// Depth of windows with an alpha channel.
+const ARGB_DEPTH: u8 = 32;
 
 /// How long after a display change window positions are checked: window managers move windows
 /// around while they adapt.
@@ -42,19 +46,6 @@ const STACK_INTERVAL: Duration = Duration::from_secs(1);
 const STACK_TIMEOUT: Duration = Duration::from_secs(2);
 /// Name of the single window in span mode, as on Windows.
 const SPAN_DEVICE: &str = "SPAN_ALL";
-
-const LEFT_DOWN: u8 = 1;
-const LEFT_PRESSED: u8 = 2;
-/// Primary button state for [`poll_left_mouse_button`], which has no access to the host.
-static LEFT_BUTTON: AtomicU8 = AtomicU8::new(0);
-
-/// Returns `(is_down, pressed_since_last_poll)` for the primary mouse button, as last sampled by
-/// the desktop host. Always `(false, false)` on Wayland.
-#[must_use]
-pub fn poll_left_mouse_button() -> (bool, bool) {
-    let state = LEFT_BUTTON.fetch_and(!LEFT_PRESSED, Ordering::Relaxed);
-    (state & LEFT_DOWN != 0, state & LEFT_PRESSED != 0)
-}
 
 /// Multi-monitor X11 desktop host owning one wallpaper window per monitor.
 pub(crate) struct X11Host {
@@ -165,7 +156,7 @@ impl X11Host {
         {
             tracing::warn!(error = %err, "the wallpaper will not receive clicks");
         }
-        host.stack_below_icons();
+        host.restack();
         host.sample_pause();
         Ok(host)
     }
@@ -259,7 +250,7 @@ impl X11Host {
             out.topology_diff = self.reconcile_monitors()?;
         }
         self.settle();
-        self.keep_below_icons();
+        self.keep_stacking();
         if check_pause_now || !out.topology_diff.is_empty() {
             self.sample_pause();
         }
@@ -309,12 +300,12 @@ impl X11Host {
             Event::XinputRawButtonPress(ev) if ev.detail == 1 => {
                 let (down, up) = self.button_events.get();
                 self.button_events.set((down + 1, up));
-                LEFT_BUTTON.fetch_or(LEFT_DOWN | LEFT_PRESSED, Ordering::Relaxed);
+                left_pressed();
             }
             Event::XinputRawButtonRelease(ev) if ev.detail == 1 => {
                 let (down, up) = self.button_events.get();
                 self.button_events.set((down, up + 1));
-                LEFT_BUTTON.fetch_and(!LEFT_DOWN, Ordering::Relaxed);
+                set_left_held(false);
             }
             _ => {}
         }
@@ -361,7 +352,7 @@ impl X11Host {
             self.windows.push(WallpaperWindow::from_x11(window));
         }
         if !diff.added.is_empty() {
-            self.stack_below_icons();
+            self.restack();
             if !self.concealed.get() {
                 self.reveal_windows();
             }
@@ -404,8 +395,8 @@ impl X11Host {
         }
     }
 
-    /// Puts the wallpapers back below the desktop icons when the stacking order changed.
-    fn keep_below_icons(&mut self) {
+    /// Puts the wallpapers back in their place when the stacking order changed.
+    fn keep_stacking(&mut self) {
         if !self.check_stacking
             || self
                 .last_stacked
@@ -414,41 +405,55 @@ impl X11Host {
             return;
         }
         self.check_stacking = false;
-        if self.needs_lowering(&self.stacking()) {
-            self.stack_below_icons();
+        if self.is_misplaced(&self.stacking()) {
+            self.restack();
             self.last_stacked = Some(Instant::now());
         }
     }
 
-    /// Lowers the wallpapers below the icon windows and waits until that is on screen.
-    fn stack_below_icons(&self) {
+    /// Puts the wallpapers below the desktop icons and waits until that is on screen.
+    ///
+    /// A desktop window without transparency (Caja, xfdesktop, Plasma) would hide them, so they go
+    /// above it and cover its icons.
+    fn restack(&self) {
         let managed = self.wait_for_stacking(|host, stacking| {
             host.x11_windows().all(|w| stacking.contains(&w.id()))
         });
         let time = server_time();
+        let mode = if self
+            .stacking()
+            .iter()
+            .any(|id| self.desktop_window(*id) == Some(Desktop::Opaque))
+        {
+            StackMode::ABOVE
+        } else {
+            StackMode::BELOW
+        };
         for window in self.x11_windows() {
-            window.lower(&self.atoms, time);
+            window.restack(&self.atoms, time, mode);
         }
         // Without a window manager the X server has already restacked them.
         if !managed {
             return;
         }
-        if !self.wait_for_stacking(|host, stacking| !host.needs_lowering(stacking)) {
-            tracing::warn!("the window manager did not put the wallpaper below the desktop icons");
+        if !self.wait_for_stacking(|host, stacking| !host.is_misplaced(stacking)) {
+            tracing::warn!(
+                "the window manager did not put the wallpaper in its place behind the windows"
+            );
             return;
         }
         // Muffin only copies the order of desktop windows to the screen while it has at least one
         // ordinary window; with an empty workspace the wallpaper would stay drawn over the icons.
         // An invisible window that exists for a moment makes it do so, and the order then stays.
         let stacking = self.stacking();
-        if stacking.iter().any(|id| self.is_icon_window(*id))
+        if stacking.iter().any(|id| self.desktop_window(*id).is_some())
             && !stacking.iter().any(|id| !self.is_desktop_type(*id))
         {
             self.nudge_compositor();
         }
     }
 
-    /// Shows and removes an invisible ordinary window (see [`Self::stack_below_icons`]).
+    /// Shows and removes an invisible ordinary window (see [`Self::restack`]).
     fn nudge_compositor(&self) {
         let helper = match HelperWindow::map(&self.conn, self.screen, &self.atoms) {
             Ok(helper) => helper,
@@ -497,22 +502,37 @@ impl X11Host {
         )
     }
 
-    /// Whether a wallpaper is above an icon window. `false` while a wallpaper is not managed yet.
-    fn needs_lowering(&self, stacking: &[Window]) -> bool {
+    /// Whether a wallpaper is on the wrong side of a desktop window. `false` while a wallpaper is
+    /// not managed yet.
+    fn is_misplaced(&self, stacking: &[Window]) -> bool {
         let ours: Vec<Window> = self.x11_windows().map(X11Window::id).collect();
         ours.iter().all(|id| stacking.contains(id))
-            && is_above_icons(
+            && is_out_of_order(
                 &ours,
-                stacking
-                    .iter()
-                    .map(|id| (*id, !ours.contains(id) && self.is_icon_window(*id))),
+                stacking.iter().map(|id| {
+                    let desktop = (!ours.contains(id)).then(|| self.desktop_window(*id));
+                    (*id, desktop.flatten())
+                }),
             )
     }
 
-    /// Whether `window` is a desktop window of another program (and not another wallpaper, which
-    /// may overlap this one for a moment while wallpapers are switched).
-    fn is_icon_window(&self, window: Window) -> bool {
-        self.is_desktop_type(window) && !self.is_wallpaper(window)
+    /// The kind of `window` when it is a desktop window of another program (and not another
+    /// wallpaper, which may overlap this one for a moment while wallpapers are switched).
+    fn desktop_window(&self, window: Window) -> Option<Desktop> {
+        if !self.is_desktop_type(window) || self.is_wallpaper(window) {
+            return None;
+        }
+        let geometry = self
+            .conn
+            .get_geometry(window)
+            .ok()?
+            .reply_unchecked()
+            .ok()??;
+        Some(if geometry.depth == ARGB_DEPTH {
+            Desktop::Transparent
+        } else {
+            Desktop::Opaque
+        })
     }
 
     fn is_desktop_type(&self, window: Window) -> bool {
@@ -564,11 +584,7 @@ impl X11Host {
         else {
             return;
         };
-        if pointer.mask.contains(KeyButMask::BUTTON1) {
-            LEFT_BUTTON.fetch_or(LEFT_DOWN, Ordering::Relaxed);
-        } else {
-            LEFT_BUTTON.fetch_and(!LEFT_DOWN, Ordering::Relaxed);
-        }
+        set_left_held(pointer.mask.contains(KeyButMask::BUTTON1));
         if self.under_pointer.0 != pointer.child {
             self.under_pointer = (pointer.child, self.is_desktop_surface(pointer.child));
         }
@@ -581,9 +597,19 @@ impl X11Host {
     }
 
     /// Whether a direct child of the root window lets the wallpaper be seen: nothing at all, the
-    /// icon window, or the window manager's invisible guard window.
+    /// icon window, a wallpaper, or the window manager's invisible guard window.
     fn is_desktop_surface(&self, child: Window) -> bool {
-        if child == x11rb::NONE || self.is_icon_window(child) {
+        if child == x11rb::NONE || self.is_desktop_type(child) {
+            return true;
+        }
+        // Xfwm and Openbox put even desktop windows, wallpapers included, inside a frame.
+        let framed = self
+            .conn
+            .query_tree(child)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|tree| tree.children.iter().any(|id| self.is_desktop_type(*id)));
+        if framed {
             return true;
         }
         let name = self
@@ -634,15 +660,28 @@ fn selected_monitors(all: Vec<MonitorInfo>, config: &DesktopHostConfig) -> Vec<M
     }
 }
 
-/// Whether any of `ours` is above an icon window in `stacking` (bottom to top, each entry marked
-/// as icon window or not).
-fn is_above_icons(ours: &[Window], stacking: impl IntoIterator<Item = (Window, bool)>) -> bool {
+/// A desktop window of another program, by whether the wallpaper shows through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Desktop {
+    Transparent,
+    Opaque,
+}
+
+/// Whether one of `ours` is above a transparent desktop window or below an opaque one, in a
+/// bottom to top `stacking`.
+fn is_out_of_order(
+    ours: &[Window],
+    stacking: impl IntoIterator<Item = (Window, Option<Desktop>)>,
+) -> bool {
     let mut seen_icons = false;
-    for (window, is_icons) in stacking {
-        if seen_icons && ours.contains(&window) {
+    let mut seen_ours = false;
+    for (window, desktop) in stacking {
+        let is_ours = ours.contains(&window);
+        if (is_ours && seen_icons) || (desktop == Some(Desktop::Opaque) && seen_ours) {
             return true;
         }
-        seen_icons |= is_icons;
+        seen_ours |= is_ours;
+        seen_icons |= desktop == Some(Desktop::Transparent);
     }
     false
 }
@@ -665,12 +704,17 @@ mod tests {
     }
 
     #[test]
-    fn wallpapers_are_lowered_only_when_above_an_icon_window() {
-        let stack = |icons: Window, order: [Window; 3]| order.map(|id| (id, id == icons));
-        assert!(is_above_icons(&[2], stack(1, [1, 2, 9])));
-        assert!(!is_above_icons(&[2], stack(1, [2, 1, 9])));
-        assert!(is_above_icons(&[2, 3], stack(1, [2, 1, 3])));
-        assert!(!is_above_icons(&[2], stack(7, [9, 2, 8])));
+    fn wallpapers_belong_below_transparent_and_above_opaque_desktops() {
+        let stack = |desktop: Window, kind: Desktop, order: [Window; 3]| {
+            order.map(|id| (id, (id == desktop).then_some(kind)))
+        };
+        let icons = Desktop::Transparent;
+        assert!(is_out_of_order(&[2], stack(1, icons, [1, 2, 9])));
+        assert!(!is_out_of_order(&[2], stack(1, icons, [2, 1, 9])));
+        assert!(is_out_of_order(&[2, 3], stack(1, icons, [2, 1, 3])));
+        assert!(!is_out_of_order(&[2], stack(7, icons, [9, 2, 8])));
+        assert!(is_out_of_order(&[2], stack(1, Desktop::Opaque, [2, 1, 9])));
+        assert!(!is_out_of_order(&[2], stack(1, Desktop::Opaque, [1, 2, 9])));
     }
 
     #[test]
