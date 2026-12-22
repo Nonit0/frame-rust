@@ -75,6 +75,9 @@
 
   // Wording that differs on Linux. Catalogs translate it under `<key>.linux`.
   const LINUX_TEXT = {
+    "header.importTitle": "Add local video, image, web, scene, or Live2D (.model3.json) wallpapers",
+    "music.tabTitle": "Native low-power Now Playing wallpaper for Spotify and other players",
+    "music.sourceHint": "Follow only Spotify, or any app that supports MPRIS (includes browser players).",
     "inspector.openFolderTitle": "Open in file manager",
     "music.subtitle": "Native low-power wallpaper reacting to Spotify or any player that supports MPRIS, using local album art. It makes no network requests and does not start a browser engine.",
     "music.vizToggleHint": "When disabled, audio capture and FFT analysis are completely stopped for lowest CPU usage.",
