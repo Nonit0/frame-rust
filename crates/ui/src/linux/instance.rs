@@ -90,11 +90,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(first);
-        assert!(
-            SingleInstanceGuard::acquire_in(&dir)
-                .expect("lock")
-                .is_some()
-        );
+        // A process forked by another test can hold a copy of the lock until it calls exec.
+        while SingleInstanceGuard::acquire_in(&dir)
+            .expect("lock")
+            .is_none()
+        {
+            assert!(Instant::now() < deadline, "the lock was not released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
