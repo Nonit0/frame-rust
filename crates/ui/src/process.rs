@@ -21,6 +21,11 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// File name of the wallpaper worker.
 pub(crate) const WORKER_EXE_NAME: &str = "frame-tools.exe";
 
+/// Whether one wallpaper can stretch over all monitors.
+pub(crate) const fn can_span_monitors() -> bool {
+    true
+}
+
 /// Spawn setting shared by every helper process.
 pub(crate) trait BackgroundCommand {
     /// Runs the command without a console window.

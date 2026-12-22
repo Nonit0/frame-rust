@@ -160,6 +160,25 @@ fn main() {
                --seconds N      Auto-exit after N seconds (for smoke testing)\n\
                --config <path>  Override settings.json path"
         );
+        #[cfg(target_os = "linux")]
+        println!(
+            "\nTo the instance already running (bind them to keys on Wayland):\n\
+               --pause          Pause or resume the wallpaper\n\
+               --mute           Mute or unmute it\n\
+               --next           Show the next one"
+        );
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(action) = args
+        .iter()
+        .find_map(|arg| frame_ui::hotkeys::HotkeyAction::from_flag(arg))
+    {
+        if let Err(err) = frame_ui::instance::SingleInstanceGuard::send(action) {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
         return;
     }
 

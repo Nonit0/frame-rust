@@ -350,6 +350,7 @@
   "settings.hotkey.mute": "静音 / 取消静音壁纸音频",
   "settings.hotkey.next": "播放列表中的下一张壁纸",
   "settings.hotkey.pause": "暂停 / 继续播放壁纸",
+  "settings.hotkey.waylandHint": "请在桌面的键盘设置中将这些命令添加为自定义快捷键。Wayland 不允许应用自行占用按键。",
   "settings.language": "语言",
   "settings.languageDesc": "界面语言",
   "settings.masterVolume": "主音量",

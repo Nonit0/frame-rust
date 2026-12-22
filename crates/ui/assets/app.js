@@ -72,6 +72,7 @@
   // `https://frameui.localhost/` by WebView2.
   const IS_LINUX = window.location.protocol === "frameui:";
   document.documentElement.dataset.platform = IS_LINUX ? "linux" : "windows";
+  if (window.FRAME_WAYLAND) document.documentElement.dataset.session = "wayland";
 
   // Wording that differs on Linux. Catalogs translate it under `<key>.linux`.
   const LINUX_TEXT = {

@@ -896,7 +896,7 @@
               <div class="win-pivot" id="display-mode-pivot" title="Multi-monitor layout" data-i18n-title="displays.layoutTitle">
                 <button class="win-seg is-active" data-display-mode="per_monitor" data-i18n="displays.perDisplay">Per Display</button>
                 <button class="win-seg" data-display-mode="clone" data-i18n="displays.clone">Clone</button>
-                <button class="win-seg" data-display-mode="span" data-i18n="displays.spanAll">Span All</button>
+                <button class="win-seg not-wayland" data-display-mode="span" data-i18n="displays.spanAll">Span All</button>
               </div>
               <button class="win-btn" id="btn-refresh-displays" data-i18n="common.refresh">Refresh</button>
             </div>
@@ -1317,7 +1317,17 @@
           </div>
 
           <div class="settings-group-label" data-i18n="settings.group.hotkeys">Global Keyboard Shortcuts</div>
-          <div class="settings-stack">
+          <div class="settings-stack wayland-only">
+            <div class="win-setting-card">
+              <div class="setting-title" data-i18n="settings.hotkey.waylandHint">Add these commands as custom shortcuts in your desktop's keyboard settings. Wayland does not let apps reserve keys themselves.</div>
+            </div>
+            <div class="win-setting-card hotkey-legend-card">
+              <div class="hotkey-row"><span data-i18n="settings.hotkey.pause">Pause / Resume wallpaper</span><kbd class="kbd-badge">frame-rust --pause</kbd></div>
+              <div class="hotkey-row"><span data-i18n="settings.hotkey.mute">Mute / Unmute wallpaper audio</span><kbd class="kbd-badge">frame-rust --mute</kbd></div>
+              <div class="hotkey-row"><span data-i18n="settings.hotkey.next">Next wallpaper in playlist</span><kbd class="kbd-badge">frame-rust --next</kbd></div>
+            </div>
+          </div>
+          <div class="settings-stack not-wayland">
             <div class="win-setting-card">
               <div class="setting-lead">
                 <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">

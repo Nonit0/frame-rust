@@ -635,7 +635,9 @@ impl WallpaperSupervisor {
             .arg(effective_volume.to_string());
         if monitor_key != "default" {
             cmd.arg("--monitor").arg(monitor_key);
-        } else if settings.display_mode.eq_ignore_ascii_case("span") {
+        } else if settings.display_mode.eq_ignore_ascii_case("span")
+            && crate::process::can_span_monitors()
+        {
             cmd.arg("--span");
         }
         if let Some(ev_name) = ready_event_name {

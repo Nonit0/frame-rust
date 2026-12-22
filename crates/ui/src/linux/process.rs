@@ -13,6 +13,16 @@ use rustix::process::{Pid, Signal, kill_process_group, set_parent_process_death_
 /// File name of the wallpaper worker.
 pub(crate) const WORKER_EXE_NAME: &str = "frame-tools";
 
+/// Whether the session is Wayland, as the wallpaper worker decides it.
+pub(crate) fn is_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty())
+}
+
+/// Whether one wallpaper can stretch over all monitors: a Wayland surface belongs to one.
+pub(crate) fn can_span_monitors() -> bool {
+    !is_wayland()
+}
+
 /// Spawn setting shared by every helper process.
 pub(crate) trait BackgroundCommand {
     /// Puts the command in its own process group and ties its life to this process.

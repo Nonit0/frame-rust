@@ -1,6 +1,7 @@
 //! Global shortcuts on X11: Ctrl+Alt+P (pause), Ctrl+Alt+M (mute) and Ctrl+Alt+N (next).
 //!
-//! Wayland lets no client grab keys, so registration fails there and the app runs without them.
+//! Wayland lets no client grab keys, so registration fails there. Its desktops can bind keys to
+//! `frame-ui --pause`, `--mute` and `--next` instead, which work through `instance.rs`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -23,6 +24,34 @@ pub enum HotkeyAction {
     ToggleMute,
     /// Show the next wallpaper.
     NextWallpaper,
+}
+
+impl HotkeyAction {
+    /// Command line flag that asks the running instance for this action.
+    #[must_use]
+    pub fn from_flag(flag: &str) -> Option<Self> {
+        match flag {
+            "--pause" => Some(Self::TogglePause),
+            "--mute" => Some(Self::ToggleMute),
+            "--next" => Some(Self::NextWallpaper),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn to_byte(self) -> u8 {
+        match self {
+            Self::TogglePause => b'p',
+            Self::ToggleMute => b'm',
+            Self::NextWallpaper => b'n',
+        }
+    }
+
+    pub(crate) fn from_byte(byte: u8) -> Option<Self> {
+        SHORTCUTS
+            .iter()
+            .find(|(letter, _)| *letter == byte)
+            .map(|(_, action)| *action)
+    }
 }
 
 /// Lowercase Latin keysyms are their ASCII codes.
@@ -48,7 +77,7 @@ impl GlobalHotkeys {
     }
 
     fn register() -> Result<Self, Box<dyn std::error::Error>> {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if crate::process::is_wayland() {
             return Err("Wayland does not support them".into());
         }
         let (connection, screen) = RustConnection::connect(None)?;

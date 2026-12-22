@@ -39,6 +39,8 @@
 [hidden] { display: none !important; }
 [data-platform="linux"] .windows-only,
 [data-platform="windows"] .linux-only { display: none !important; }
+[data-session="wayland"] .not-wayland,
+html:not([data-session="wayland"]) .wayland-only { display: none !important; }
 [data-platform="linux"] { color-scheme: dark; }
 button svg { flex-shrink: 0; }
 .link-btn, .win-chip, .rule-badge, .upd-ver-pill, .upd-size-pill, .ctx-item {

@@ -350,6 +350,7 @@
   "settings.hotkey.mute": "Duvar kağıdı sesini kapat / aç",
   "settings.hotkey.next": "Çalma listesindeki sonraki duvar kağıdı",
   "settings.hotkey.pause": "Duvar kağıdını duraklat / devam ettir",
+  "settings.hotkey.waylandHint": "Bu komutları masaüstünüzün klavye ayarlarında özel kısayol olarak ekleyin. Wayland, uygulamaların tuşları kendilerinin ayırmasına izin vermez.",
   "settings.language": "Dil",
   "settings.languageDesc": "Arayüz dili",
   "settings.masterVolume": "Ana Ses Düzeyi",

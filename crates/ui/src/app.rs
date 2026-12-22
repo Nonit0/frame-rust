@@ -215,6 +215,12 @@ impl UiSession {
                 "addEventListener('contextmenu', (event) => event.preventDefault());",
             )
         };
+        #[cfg(target_os = "linux")]
+        let builder = if crate::process::is_wayland() {
+            builder.with_initialization_script("window.FRAME_WAYLAND = true;")
+        } else {
+            builder
+        };
         let builder = builder
             .with_bounds(bounds)
             .with_background_color((28, 31, 36, 255))
@@ -807,6 +813,13 @@ impl UiApp {
                 .as_mut()
                 .map(GlobalHotkeys::poll_actions)
                 .unwrap_or_default();
+            #[cfg(target_os = "linux")]
+            let hotkey_acts = hotkey_acts.into_iter().chain(
+                self.single_instance
+                    .as_ref()
+                    .map(SingleInstanceGuard::poll_actions)
+                    .unwrap_or_default(),
+            );
             for act in hotkey_acts {
                 match act {
                     HotkeyAction::TogglePause => self.handle_tray(TrayCommand::TogglePause),
