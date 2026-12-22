@@ -116,7 +116,7 @@ fn main() -> ExitCode {
         "show-config" => phase5::cmd_show_config(&args[1..]),
         #[cfg(windows)]
         "run-app" => phase5::cmd_run_app(&args[1..]),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         "run-wallpaper" => phase5::cmd_run_wallpaper(&args[1..]),
         #[cfg(all(not(windows), not(target_os = "linux")))]
         "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "run-color" | "run-video"
@@ -126,9 +126,10 @@ fn main() -> ExitCode {
         )),
         #[cfg(target_os = "linux")]
         "probe-desktop" | "test-gdi-embed" | "bench-wgpu-24h2" | "bench-video" | "run-music"
-        | "run-web" | "test-web-shim" | "probe-audio" | "run-app" | "run-wallpaper" => Err(
-            format!("{cmd} is unsupported on this platform; only headless commands are available"),
-        ),
+        | "run-stream" | "probe-libmpv" | "run-web" | "test-web-shim" | "probe-audio"
+        | "run-app" => Err(format!(
+            "{cmd} is unsupported on this platform; only headless commands are available"
+        )),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -1664,14 +1665,15 @@ fn print_help() {
           compare <ref> <cand> [--diff-out <png>]
           list-library [--extra-dir <path>] [--type <kind>] [--we-assets <path>]
           show-config [--config <path>]
-        Desktop commands (Wayland, see docs/linux.md):
+        Desktop commands (X11 or Wayland, see docs/linux.md):
+          run-wallpaper [path-or-title-or-id] [--save] [--fps N] [--volume 0..100] [--mute] [--monitor NAME|--span] [--seconds N]
           run-color [--fps N] [--seconds N] [--monitor NAME] [--no-pause]
           run-scene <scene-dir-or-pkg> [--fps N] [--seconds N] [--monitor NAME] [--we-assets <path>] [--no-pause] [--high-perf] [--mute] [--volume 0..100]
           run-live2d <model3-or-dir> [--fps N] [--seconds N] [--monitor NAME] [--high-perf] [--no-pause] [--no-tray]
           run-video <video-gif-image-or-project-dir> [--seconds N] [--monitor NAME] [--backend software] [--mute]
         Unsupported commands:
           probe-desktop, test-gdi-embed, bench-wgpu-24h2, bench-video, run-web,
-          test-web-shim, probe-audio, run-app, run-wallpaper"
+          run-music, run-stream, test-web-shim, probe-audio, run-app"
     );
 }
 

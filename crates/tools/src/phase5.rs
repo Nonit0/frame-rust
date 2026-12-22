@@ -7,7 +7,7 @@
 //!   the native Windows system tray menu.
 
 use std::collections::HashMap;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(windows)]
@@ -22,14 +22,14 @@ use frame_desktop_host::{
     enable_per_monitor_dpi_awareness,
 };
 use frame_scene::{AppSettings, scan_wallpaper_library};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use frame_scene::{WallpaperProject, WallpaperType};
 
 use crate::parse_str_flag;
+#[cfg(any(windows, target_os = "linux"))]
+use crate::{cmd_run_video, has_flag, live2d, parse_opt_u64_flag, phase4b};
 #[cfg(windows)]
-use crate::{
-    cmd_run_video, has_flag, install_ctrlc_flag, live2d, parse_opt_u64_flag, phase3, phase4b,
-};
+use crate::{install_ctrlc_flag, phase3};
 
 /// `frame-tools list-library [--extra-dir <path>] [--type scene|video|web|application]`
 pub(crate) fn cmd_list_library(args: &[String]) -> Result<(), String> {
@@ -293,7 +293,7 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
 }
 
 /// `frame-tools run-wallpaper [id-or-title-or-path] [--fps N] [--volume 0..100] [--mute] [--save] [--no-tray] [--seconds N]`
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
     let config_path = parse_str_flag(args, "--config")
         .map(PathBuf::from)
@@ -419,7 +419,7 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             }
             forward_common_flags(flag_args, &mut fwd);
             if frame_scene::is_stream_wallpaper_dir(&resolved_path) {
-                crate::stream::cmd_run_stream(&fwd)
+                run_stream(&fwd)
             } else {
                 cmd_run_video(&fwd)
             }
@@ -435,11 +435,11 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
                 fwd.push(pdir.to_string_lossy().into_owned());
             }
             forward_common_flags(flag_args, &mut fwd);
-            phase3::cmd_run_web(&fwd)
+            run_web(&fwd)
         }
         WallpaperType::Application => {
             forward_common_flags(flag_args, &mut fwd);
-            cmd_run_app(&fwd)
+            run_app(&fwd)
         }
         WallpaperType::Live2D => {
             fwd.push("--fps".into());
@@ -564,7 +564,7 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
                 music_args.push(be.to_string());
             }
             forward_common_flags(flag_args, &mut music_args);
-            crate::music::cmd_run_music(&music_args)
+            run_music(&music_args)
         }
         other => Err(format!(
             "unsupported wallpaper type `{other:?}` for `{}`",
@@ -574,6 +574,33 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+use {
+    crate::music::cmd_run_music as run_music, crate::stream::cmd_run_stream as run_stream,
+    cmd_run_app as run_app, phase3::cmd_run_web as run_web,
+};
+
+/// Windows executables cannot be embedded behind a Linux desktop.
+#[cfg(target_os = "linux")]
+fn run_app(_args: &[String]) -> Result<(), String> {
+    Err("application wallpapers are Windows programs (.exe) and cannot run on Linux".into())
+}
+
+#[cfg(target_os = "linux")]
+fn run_web(_args: &[String]) -> Result<(), String> {
+    Err("web wallpapers are not supported on Linux yet".into())
+}
+
+#[cfg(target_os = "linux")]
+fn run_stream(_args: &[String]) -> Result<(), String> {
+    Err("YouTube stream wallpapers are not supported on Linux yet".into())
+}
+
+#[cfg(target_os = "linux")]
+fn run_music(_args: &[String]) -> Result<(), String> {
+    Err("music wallpapers are not supported on Linux yet".into())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 fn forward_common_flags(src: &[String], dst: &mut Vec<String>) {
     if let Some(secs) = parse_opt_u64_flag(src, "--seconds") {
         dst.push("--seconds".into());
@@ -600,7 +627,7 @@ fn forward_common_flags(src: &[String], dst: &mut Vec<String>) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn resolve_wallpaper_query(query: &str, settings: &AppSettings) -> Result<PathBuf, String> {
     let direct = PathBuf::from(query);
     if direct.exists() {
@@ -620,7 +647,7 @@ fn resolve_wallpaper_query(query: &str, settings: &AppSettings) -> Result<PathBu
     ))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn resolve_preset_and_type(
     path: &Path,
     settings: &AppSettings,
@@ -676,7 +703,7 @@ fn resolve_preset_and_type(
     ))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn detect_wallpaper_type(path: &Path) -> Result<WallpaperType, String> {
     if frame_scene::is_music_wallpaper_dir(path) {
         return Ok(WallpaperType::Music);
@@ -765,7 +792,7 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
 

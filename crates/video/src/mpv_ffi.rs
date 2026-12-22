@@ -150,6 +150,8 @@ pub mod render_param {
     pub const OPENGL_FBO: c_int = 3;
     /// `MPV_RENDER_PARAM_FLIP_Y`: `int*`.
     pub const FLIP_Y: c_int = 4;
+    /// `MPV_RENDER_PARAM_X11_DISPLAY`: `Display*`.
+    pub const X11_DISPLAY: c_int = 8;
     /// `MPV_RENDER_PARAM_WL_DISPLAY`: `struct wl_display*`.
     pub const WL_DISPLAY: c_int = 9;
 }
@@ -795,6 +797,7 @@ mod tests {
         assert_eq!(size_of::<MpvOpenglFbo>(), 16);
         assert_eq!(size_of::<MpvOpenglInitParams>(), 2 * size_of::<usize>());
         assert_eq!(size_of::<MpvRenderParam>(), 2 * size_of::<usize>());
+        assert_eq!(render_param::X11_DISPLAY, 8);
         assert_eq!(render_param::WL_DISPLAY, 9);
     }
 

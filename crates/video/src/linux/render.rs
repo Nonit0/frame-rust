@@ -141,14 +141,17 @@ impl RenderContext {
                 kind: render_param::OPENGL_INIT_PARAMS,
                 data: std::ptr::from_mut(&mut init).cast(),
             },
-            // Lets VA-API share frames on Wayland. On X11 it would need an Xlib display, and mpv
-            // copies the frames instead.
-            match target {
-                NativeTarget::Wayland { display, .. } => MpvRenderParam {
+            // Lets VA-API share frames with OpenGL instead of copying them.
+            match (target, egl.xlib_display()) {
+                (NativeTarget::Wayland { display, .. }, _) => MpvRenderParam {
                     kind: render_param::WL_DISPLAY,
                     data: display.as_ptr(),
                 },
-                NativeTarget::Xcb { .. } => MpvRenderParam {
+                (NativeTarget::Xcb { .. }, Some(display)) => MpvRenderParam {
+                    kind: render_param::X11_DISPLAY,
+                    data: display.as_ptr(),
+                },
+                (NativeTarget::Xcb { .. }, None) => MpvRenderParam {
                     kind: render_param::INVALID,
                     data: std::ptr::null_mut(),
                 },
