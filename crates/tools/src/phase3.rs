@@ -147,6 +147,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
             high_perf_gpu,
             dpi_scale: win.monitor().dpi_x.max(48) as f32 / 96.0,
             css_filter: css_filter.clone(),
+            wayland: wayland_placement(&host, win.monitor()),
         };
         let view = WebWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
         views.insert(win.monitor().device_name.clone(), view);
@@ -193,6 +194,42 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     drop(host);
     println!("Stopped web wallpaper cleanly. Desktop surface restored.");
     Ok(())
+}
+
+/// Windows needs no separate window for the page.
+#[cfg(windows)]
+const fn wayland_placement(
+    _host: &DesktopHost,
+    _monitor: &frame_desktop_host::MonitorInfo,
+) -> Option<frame_web::WaylandPlacement> {
+    None
+}
+
+/// Where the page's own window goes on Wayland; `None` on X11.
+#[cfg(target_os = "linux")]
+fn wayland_placement(
+    host: &DesktopHost,
+    monitor: &frame_desktop_host::MonitorInfo,
+) -> Option<frame_web::WaylandPlacement> {
+    use frame_desktop_host::EmbeddingMode;
+    let layer_shell = match host.embed_target().mode {
+        EmbeddingMode::X11Desktop => return None,
+        EmbeddingMode::WlrLayerShell => true,
+        EmbeddingMode::GnomeShellExtension => false,
+    };
+    let logical =
+        |pixels: i32| (f64::from(pixels) * 96.0 / f64::from(monitor.dpi_x.max(1))).round() as i32;
+    let bounds = monitor.bounds;
+    Some(frame_web::WaylandPlacement {
+        monitor: monitor.device_name.clone(),
+        origin: (logical(bounds.left), logical(bounds.top)),
+        size: (
+            logical(bounds.width() as i32).unsigned_abs(),
+            logical(bounds.height() as i32).unsigned_abs(),
+        ),
+        layer_shell,
+        above_background: frame_desktop_host::wallpaper_covers_desktop_icons(),
+    })
 }
 
 /// Sleeps until something happens or `timeout_ms` passed.
@@ -312,6 +349,7 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
             high_perf_gpu: false,
             dpi_scale: win.monitor().dpi_x.max(48) as f32 / 96.0,
             css_filter: None,
+            wayland: None,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -484,6 +522,7 @@ fn run_web_event_loop(
                             )
                             .ok()
                             .and_then(|s| s.display_override_for_path(root_dir).to_css_filter()),
+                            wayland: wayland_placement(host, added),
                         };
                         let view = WebWallpaperView::build_for_window(win, cfg)
                             .map_err(|e| e.to_string())?;

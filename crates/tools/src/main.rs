@@ -1670,7 +1670,7 @@ fn print_help() {
           run-scene <scene-dir-or-pkg> [--fps N] [--seconds N] [--monitor NAME] [--we-assets <path>] [--no-pause] [--high-perf] [--mute] [--volume 0..100]
           run-live2d <model3-or-dir> [--fps N] [--seconds N] [--monitor NAME] [--high-perf] [--no-pause] [--no-tray]
           run-video <video-gif-image-or-project-dir> [--seconds N] [--monitor NAME] [--backend software] [--mute]
-          run-web <web-dir-or-html> [--fps N] [--seconds N] [--monitor NAME] [--mute] [--no-pause] (X11 only)
+          run-web <web-dir-or-html> [--fps N] [--seconds N] [--monitor NAME] [--mute] [--no-pause]
           run-music [--source all|spotify] [--fps N] [--seconds N] [--no-visualizer] [--no-pause]
           run-stream <stream-project-dir> [--seconds N] [--monitor NAME] [--volume 0..100] [--unmute]
           probe-audio [--seconds N]   Print the spectrum of the default output

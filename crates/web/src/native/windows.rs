@@ -12,6 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 use wry::{MemoryUsageLevel, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
+use crate::host::WaylandPlacement;
+
 const MK_LBUTTON_FLAG: usize = 0x0001;
 
 /// Compact, memory-hardened WebView2 browser arguments for web wallpapers.
@@ -44,14 +46,16 @@ pub(crate) const fn init() -> Result<(), String> {
 pub(crate) fn build<W: HasWindowHandle>(
     builder: WebViewBuilder<'_>,
     parent: &W,
+    _wayland: Option<&WaylandPlacement>,
     devtools: bool,
-) -> wry::Result<WebView> {
-    builder
+) -> wry::Result<(WebView, NativeInput)> {
+    let webview = builder
         .with_default_context_menus(devtools)
         .with_browser_accelerator_keys(devtools)
         .with_https_scheme(true)
         .with_additional_browser_args(WEB_WALLPAPER_BROWSER_ARGS)
-        .build_as_child(parent)
+        .build_as_child(parent)?;
+    Ok((webview, NativeInput::new(parent)))
 }
 
 /// Lowers or restores WebView2's memory target.
@@ -70,7 +74,7 @@ pub(crate) struct NativeInput {
 }
 
 impl NativeInput {
-    pub(crate) fn new<W: HasWindowHandle>(parent_window: &W) -> Self {
+    fn new<W: HasWindowHandle>(parent_window: &W) -> Self {
         let parent_hwnd = parent_window
             .window_handle()
             .ok()

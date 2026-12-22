@@ -11,7 +11,10 @@ pub mod protocol;
 pub mod shim;
 
 pub use error::{Result, WebError};
-pub use host::{WebIpcMessage, WebWallpaperConfig, WebWallpaperView, resolve_web_wallpaper_input};
+pub use host::{
+    WaylandPlacement, WebIpcMessage, WebWallpaperConfig, WebWallpaperView,
+    resolve_web_wallpaper_input,
+};
 #[cfg(windows)]
 pub use media_host::{
     MEDIA_PROTOCOL_SCHEME, MediaWallpaperConfig, MediaWallpaperView, is_image_media_path,

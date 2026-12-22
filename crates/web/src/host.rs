@@ -74,6 +74,24 @@ pub struct WebWallpaperConfig {
     pub dpi_scale: f32,
     /// Optional CSS `filter` string for per-wallpaper color/tone adjustments (#11).
     pub css_filter: Option<String>,
+    /// Where the page goes on Wayland, which has no windows inside windows of another toolkit.
+    /// `None` on Windows and X11: the page is a child of the parent window.
+    pub wayland: Option<WaylandPlacement>,
+}
+
+/// Monitor and mechanism for the window of a web wallpaper on Wayland.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaylandPlacement {
+    /// Connector name of the monitor.
+    pub monitor: String,
+    /// Top-left corner of the monitor in logical coordinates.
+    pub origin: (i32, i32),
+    /// Logical size of the monitor.
+    pub size: (u32, u32),
+    /// Place the window with layer shell; otherwise the GNOME Shell extension adopts it.
+    pub layer_shell: bool,
+    /// Use the layer above the background one, where the desktop shell draws over that.
+    pub above_background: bool,
 }
 
 /// Hosted WebView2 child view rendering a Wallpaper Engine HTML/JS wallpaper inside a monitor HWND.
@@ -215,9 +233,14 @@ impl WebWallpaperView {
                     }
                 })
                 .with_url(&entry_url);
-            match native::build(builder, parent_window, config.devtools) {
-                Ok(wv) => {
-                    created = Some((wv, web_context));
+            match native::build(
+                builder,
+                parent_window,
+                config.wayland.as_ref(),
+                config.devtools,
+            ) {
+                Ok((wv, input)) => {
+                    created = Some((wv, web_context, input));
                     break;
                 }
                 Err(e) => {
@@ -233,7 +256,7 @@ impl WebWallpaperView {
                 }
             }
         }
-        let (webview, web_context) = created.ok_or(WebError::WebView(last_err))?;
+        let (webview, web_context, input) = created.ok_or(WebError::WebView(last_err))?;
 
         tracing::info!(
             url = %entry_url,
@@ -242,7 +265,6 @@ impl WebWallpaperView {
             "initialized WebView2 wallpaper"
         );
 
-        let input = NativeInput::new(parent_window);
         input.refresh();
 
         Ok(Self {
