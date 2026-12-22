@@ -1,27 +1,19 @@
-//! Per-monitor WebView2 wallpaper host powered by `wry` (`build_as_child`).
+//! Per-monitor web wallpaper host powered by `wry` (`build_as_child`).
+//!
+//! WebView2 on Windows and WebKitGTK on Linux. What differs between them is in `native`.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use frame_scene::WallpaperProject;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::HasWindowHandle;
 use serde_json::Value;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, IsWindow, PostMessageW,
-    SetWindowLongPtrW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WS_EX_NOACTIVATE,
-    WS_EX_TRANSPARENT,
-};
-use windows::core::BOOL;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{
-    MemoryUsageLevel, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
-    WebViewExtWindows,
-};
+use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
 use crate::error::{Result, WebError};
+use crate::native::{self, NativeInput};
 use crate::protocol::{WALLPAPER_PROTOCOL_SCHEME, build_entry_url, serve_local_asset};
 use crate::shim::{
     MediaPlaybackState, MediaPropertiesEvent, MediaThumbnailEvent, MediaTimelineEvent,
@@ -89,8 +81,7 @@ pub struct WebWallpaperView {
     // Field declaration order matters: drop `webview` before `_web_context`.
     webview: WebView,
     _web_context: WebContext,
-    parent_hwnd: isize,
-    render_host_hwnd: Cell<isize>,
+    input: NativeInput,
     has_cross_origin_iframe: bool,
     dpi_scale: f32,
     paused: bool,
@@ -107,26 +98,6 @@ fn web_wallpaper_data_dir() -> PathBuf {
     let base = frame_scene::local_data_dir();
     base.join("frame-rust").join("webview-wallpaper")
 }
-
-/// Compact, memory-hardened WebView2 browser arguments for web wallpapers.
-///
-/// Must stay strictly under 520 characters (WebView2 Runtime 159+ rejects
-/// `AdditionalBrowserArguments` above ~600 chars with `HRESULT(0x80070490)`), and must remain
-/// 100% identical across all web wallpapers so shared `webview-wallpaper` profiles never hit
-/// `HRESULT(0x8007139F)` (`ERROR_INVALID_STATE`).
-const WEB_WALLPAPER_BROWSER_ARGS: &str = "\
---autoplay-policy=no-user-gesture-required \
---disable-features=msWebOOUI,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,msEdgeSidebarV2 \
---disable-sync \
---disable-extensions \
---renderer-process-limit=1 \
---num-raster-threads=2 \
---js-flags=--max-old-space-size=128,--optimize-for-size \
---force-gpu-mem-available-mb=128 \
---disk-cache-size=8388608 \
---disable-background-timer-throttling \
---disable-renderer-backgrounding \
---disable-backgrounding-occluded-windows";
 
 impl WebWallpaperView {
     /// Builds and attaches a child WebView2 instance to `parent_window` (e.g. `WallpaperWindow`).
@@ -179,10 +150,9 @@ impl WebWallpaperView {
             size: PhysicalSize::new(config.width.max(1), config.height.max(1)).into(),
         };
 
+        native::init().map_err(WebError::WebView)?;
         let data_dir = web_wallpaper_data_dir();
         let _ = std::fs::create_dir_all(&data_dir);
-
-        let browser_args = WEB_WALLPAPER_BROWSER_ARGS;
 
         // Retry briefly if a retiring overlap-hotswap worker is still releasing the WebView2
         // environment lock (`0x8007139F` / `ERROR_INVALID_STATE`).
@@ -195,16 +165,12 @@ impl WebWallpaperView {
             let mut web_context = WebContext::new(Some(data_dir.clone()));
             let root_for_protocol = root_for_protocol.clone();
             let ipc_sink = Arc::clone(&ipc_sink);
-            let res = WebViewBuilder::new_with_web_context(&mut web_context)
+            let builder = WebViewBuilder::new_with_web_context(&mut web_context)
                 .with_bounds(bounds)
                 .with_background_color((0, 0, 0, 255))
                 .with_autoplay(true)
                 .with_devtools(config.devtools)
-                .with_default_context_menus(config.devtools)
-                .with_browser_accelerator_keys(config.devtools)
-                .with_https_scheme(true)
                 .with_initialization_script(&preload_js)
-                .with_additional_browser_args(browser_args)
                 .with_custom_protocol(WALLPAPER_PROTOCOL_SCHEME.to_string(), move |_wv_id, req| {
                     serve_local_asset(&root_for_protocol, &req)
                 })
@@ -248,9 +214,8 @@ impl WebWallpaperView {
                         }
                     }
                 })
-                .with_url(&entry_url)
-                .build_as_child(parent_window);
-            match res {
+                .with_url(&entry_url);
+            match native::build(builder, parent_window, config.devtools) {
                 Ok(wv) => {
                     created = Some((wv, web_context));
                     break;
@@ -277,23 +242,13 @@ impl WebWallpaperView {
             "initialized WebView2 wallpaper"
         );
 
-        let parent_hwnd = parent_window
-            .window_handle()
-            .ok()
-            .and_then(|h| match h.as_raw() {
-                RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
-                _ => None,
-            })
-            .unwrap_or(0);
-        if parent_hwnd != 0 {
-            make_webview_children_clickthrough(HWND(parent_hwnd as *mut core::ffi::c_void));
-        }
+        let input = NativeInput::new(parent_window);
+        input.refresh();
 
         Ok(Self {
             webview,
             _web_context: web_context,
-            parent_hwnd,
-            render_host_hwnd: Cell::new(0),
+            input,
             has_cross_origin_iframe: false,
             dpi_scale: config.dpi_scale.max(0.5),
             paused: false,
@@ -333,11 +288,7 @@ impl WebWallpaperView {
         }
         let js = build_set_paused_js(paused);
         let _ = self.webview.evaluate_script(&js);
-        let _ = self.webview.set_memory_usage_level(if paused {
-            MemoryUsageLevel::Low
-        } else {
-            MemoryUsageLevel::Normal
-        });
+        native::set_low_memory(&self.webview, paused);
         self.paused = paused;
         if !paused {
             self.needs_media_resync = true;
@@ -401,11 +352,7 @@ impl WebWallpaperView {
             match msg {
                 WebIpcMessage::DomReady => {
                     self.needs_media_resync = true;
-                    if self.parent_hwnd != 0 {
-                        make_webview_children_clickthrough(HWND(
-                            self.parent_hwnd as *mut core::ffi::c_void,
-                        ));
-                    }
+                    self.input.refresh();
                 }
                 WebIpcMessage::CrossOriginIframe => {
                     self.has_cross_origin_iframe = true;
@@ -540,59 +487,6 @@ impl WebWallpaperView {
             .map_err(|e| WebError::WebView(e.to_string()))
     }
 
-    /// Locates and caches WebView2's `Chrome_RenderWidgetHostHWND` child window.
-    ///
-    /// Posting native Win32 mouse messages directly to this HWND feeds Chromium's own
-    /// `RenderWidgetHostViewAura` input router (handling cross-origin `<iframe>` OOPIF hit-tests,
-    /// DPI conversion, CSS `:hover`, WebGL raycasts, and `isTrusted: true` events) with **zero**
-    /// DevTools/CDP agent overhead and **zero** JS IPC heap churn.
-    fn resolve_render_host_hwnd(&self) -> Option<HWND> {
-        let cached = self.render_host_hwnd.get();
-        if cached != 0 {
-            let hwnd = HWND(cached as *mut core::ffi::c_void);
-            // SAFETY: `IsWindow` safely validates whether a cached Win32 `HWND` is still alive.
-            if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-                return Some(hwnd);
-            }
-            self.render_host_hwnd.set(0);
-        }
-
-        let found = find_chrome_render_widget_host(self.webview.hwnd()).or_else(|| {
-            if self.parent_hwnd != 0 {
-                find_chrome_render_widget_host(HWND(self.parent_hwnd as *mut core::ffi::c_void))
-            } else {
-                None
-            }
-        });
-        if let Some(hwnd) = found {
-            make_hwnd_clickthrough(hwnd);
-            if self.parent_hwnd != 0 {
-                make_webview_children_clickthrough(HWND(
-                    self.parent_hwnd as *mut core::ffi::c_void,
-                ));
-            }
-            self.render_host_hwnd.set(hwnd.0 as isize);
-        }
-        found
-    }
-
-    /// Posts a native Win32 mouse message directly into `Chrome_RenderWidgetHostHWND`.
-    fn post_native_mouse_message(
-        &self,
-        msg: u32,
-        wparam: usize,
-        local_x: i32,
-        local_y: i32,
-    ) -> bool {
-        let Some(rwh) = self.resolve_render_host_hwnd() else {
-            return false;
-        };
-        let lparam = pack_mouse_lparam(local_x, local_y);
-        // SAFETY: `rwh` was validated as a live child `HWND` (`Chrome_RenderWidgetHostHWND`);
-        // `PostMessageW` enqueues the message asynchronously without blocking or stealing focus.
-        unsafe { PostMessageW(Some(rwh), msg, WPARAM(wparam), lparam) }.is_ok()
-    }
-
     /// Forwards a monitor-local mouse move event (physical pixels + button bitmask) into the DOM.
     pub fn forward_mouse_move(&self, local_x: i32, local_y: i32) -> Result<()> {
         self.forward_mouse_move_with_buttons(local_x, local_y, 0)
@@ -610,12 +504,12 @@ impl WebWallpaperView {
         local_y: i32,
         buttons: u8,
     ) -> Result<()> {
-        if self.has_cross_origin_iframe {
-            const MK_LBUTTON_FLAG: usize = 0x0001;
-            let wparam = if buttons != 0 { MK_LBUTTON_FLAG } else { 0 };
-            if self.post_native_mouse_message(WM_MOUSEMOVE, wparam, local_x, local_y) {
-                return Ok(());
-            }
+        if self.has_cross_origin_iframe
+            && self
+                .input
+                .mouse_move(&self.webview, local_x, local_y, buttons != 0)
+        {
+            return Ok(());
         }
         let js = format!(
             "window.__frameBridge && window.__frameBridge.dispatchMouseMove({local_x}, {local_y}, {buttons});"
@@ -631,16 +525,12 @@ impl WebWallpaperView {
     /// `SetCapture` / `SetFocus` (which would otherwise cancel Explorer's desktop bulk icon
     /// selection rectangle on the shared desktop input queue).
     pub fn forward_mouse_button(&self, local_x: i32, local_y: i32, is_down: bool) -> Result<()> {
-        if self.has_cross_origin_iframe {
-            const MK_LBUTTON_FLAG: usize = 0x0001;
-            let (msg, wparam) = if is_down {
-                (WM_LBUTTONDOWN, MK_LBUTTON_FLAG)
-            } else {
-                (WM_LBUTTONUP, 0)
-            };
-            if self.post_native_mouse_message(msg, wparam, local_x, local_y) {
-                return Ok(());
-            }
+        if self.has_cross_origin_iframe
+            && self
+                .input
+                .mouse_button(&self.webview, local_x, local_y, is_down)
+        {
+            return Ok(());
         }
         let flag = if is_down { "true" } else { "false" };
         let js = format!(
@@ -650,81 +540,6 @@ impl WebWallpaperView {
             .evaluate_script(&js)
             .map_err(|e| WebError::WebView(e.to_string()))
     }
-}
-
-/// Packs client-local `(x, y)` coordinates into Win32 `WM_MOUSE*` `LPARAM` layout (`MAKELPARAM`).
-#[inline]
-fn pack_mouse_lparam(x: i32, y: i32) -> LPARAM {
-    let lo = (x as i16) as u16 as usize;
-    let hi = ((y as i16) as u16 as usize) << 16;
-    LPARAM((hi | lo) as isize)
-}
-
-/// Applies `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` to a WebView2 child HWND so it never
-/// intercepts native desktop hit-testing or steals drag-selection from Explorer's `SysListView32`,
-/// while still accepting explicitly posted `WM_MOUSE*` messages via `PostMessageW`.
-fn make_hwnd_clickthrough(hwnd: HWND) {
-    if hwnd.0.is_null() {
-        return;
-    }
-    // SAFETY: Reading and updating `GWL_EXSTYLE` on a validated live WebView2 child HWND.
-    unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let wanted = ex | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
-        if wanted != ex {
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted as isize);
-        }
-    }
-}
-
-fn make_webview_children_clickthrough(root: HWND) {
-    if root.0.is_null() {
-        return;
-    }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
-        make_hwnd_clickthrough(hwnd);
-        BOOL(1)
-    }
-    // SAFETY: `EnumChildWindows` synchronously visits live descendant HWNDs under `root`.
-    unsafe {
-        let _ = EnumChildWindows(Some(root), Some(enum_proc), LPARAM(0));
-    }
-}
-
-fn find_chrome_render_widget_host(root: HWND) -> Option<HWND> {
-    if root.0.is_null() {
-        return None;
-    }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let mut buf = [0u16; 64];
-        // SAFETY: `buf` is valid writable UTF-16 memory for `GetClassNameW`.
-        let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-        const TARGET: &[u8] = b"Chrome_RenderWidgetHostHWND";
-        if len == TARGET.len()
-            && buf[..len]
-                .iter()
-                .zip(TARGET.iter())
-                .all(|(&u, &b)| u == u16::from(b))
-        {
-            // SAFETY: `lparam` carries a valid `*mut HWND` pointing to `found` in the caller stack.
-            unsafe {
-                *(lparam.0 as *mut HWND) = hwnd;
-            }
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-
-    let mut found = HWND::default();
-    // SAFETY: `found` lives on the stack for the entire synchronous `EnumChildWindows` call.
-    let _ = unsafe {
-        EnumChildWindows(
-            Some(root),
-            Some(enum_proc),
-            LPARAM(std::ptr::from_mut(&mut found) as isize),
-        )
-    };
-    if found.0.is_null() { None } else { Some(found) }
 }
 
 /// Resolves either a WE web wallpaper folder (with `project.json`) or a direct `.html` file
@@ -766,28 +581,4 @@ pub fn resolve_web_wallpaper_input(
     }
 
     Err(WebError::EntryNotFound(input.to_path_buf()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{WEB_WALLPAPER_BROWSER_ARGS, pack_mouse_lparam};
-
-    #[test]
-    fn web_wallpaper_browser_args_stay_under_webview2_length_limit() {
-        assert!(
-            WEB_WALLPAPER_BROWSER_ARGS.len() < 520,
-            "WEB_WALLPAPER_BROWSER_ARGS length {} risks WebView2 0x80070490",
-            WEB_WALLPAPER_BROWSER_ARGS.len()
-        );
-        assert!(WEB_WALLPAPER_BROWSER_ARGS.contains("SpareRendererForSitePerProcess"));
-        assert!(WEB_WALLPAPER_BROWSER_ARGS.contains("--optimize-for-size"));
-        assert!(WEB_WALLPAPER_BROWSER_ARGS.contains("--num-raster-threads=2"));
-    }
-
-    #[test]
-    fn pack_mouse_lparam_matches_win32_makelparam_layout() {
-        let lp = pack_mouse_lparam(1234, 567);
-        assert_eq!((lp.0 as usize) & 0xFFFF, 1234);
-        assert_eq!(((lp.0 as usize) >> 16) & 0xFFFF, 567);
-    }
 }

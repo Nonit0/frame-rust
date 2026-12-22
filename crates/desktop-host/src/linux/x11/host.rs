@@ -160,6 +160,11 @@ impl X11Host {
             render,
             conn,
         };
+        if host.config.enable_raw_mouse_input
+            && let Err(err) = host.enable_raw_mouse_input_now()
+        {
+            tracing::warn!(error = %err, "the wallpaper will not receive clicks");
+        }
         host.stack_below_icons();
         host.sample_pause();
         Ok(host)

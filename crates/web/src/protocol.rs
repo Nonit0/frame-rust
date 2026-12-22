@@ -18,7 +18,12 @@ pub fn build_entry_url(relative_entry: &str) -> String {
         .trim_start_matches("./")
         .trim_start_matches('/')
         .to_string();
-    format!("https://{WALLPAPER_PROTOCOL_SCHEME}.localhost/{clean}")
+    if cfg!(windows) {
+        format!("https://{WALLPAPER_PROTOCOL_SCHEME}.localhost/{clean}")
+    } else {
+        // WebKitGTK serves the scheme itself; only WebView2 maps it to an https host.
+        format!("{WALLPAPER_PROTOCOL_SCHEME}://localhost/{clean}")
+    }
 }
 
 /// Resolves an incoming HTTP request path safely under `root_dir` and returns an HTTP response.
@@ -160,7 +165,11 @@ mod tests {
         assert_eq!(percent_decode("/my%20file%20name.js"), "/my file name.js");
         assert_eq!(
             build_entry_url(r".\sub\index.html"),
-            "https://frame.localhost/sub/index.html"
+            if cfg!(windows) {
+                "https://frame.localhost/sub/index.html"
+            } else {
+                "frame://localhost/sub/index.html"
+            }
         );
     }
 

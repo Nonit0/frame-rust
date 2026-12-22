@@ -18,7 +18,7 @@ impl fmt::Display for WebError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EntryNotFound(p) => write!(f, "Web wallpaper entry not found: `{}`", p.display()),
-            Self::WebView(msg) => write!(f, "WebView2 error: {msg}"),
+            Self::WebView(msg) => write!(f, "web view error: {msg}"),
             Self::Serialization(msg) => write!(f, "JS payload serialization error: {msg}"),
         }
     }
