@@ -167,7 +167,9 @@ fn work_areas(conn: &impl Connection, root: Window, atoms: &Atoms) -> Vec<PixelR
         values.truncate(4);
     }
     values
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|v| {
             let [x, y, w, h] = [v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32];
             PixelRect::new(x, y, x + w, y + h)
