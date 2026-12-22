@@ -49,7 +49,7 @@ jobs:
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libasound2-dev libwayland-dev libvulkan1 mesa-vulkan-drivers fonts-dejavu-core
+          sudo apt-get install -y build-essential pkg-config libasound2-dev libwayland-dev libgtk-3-dev libwebkit2gtk-4.1-dev libvulkan1 mesa-vulkan-drivers fonts-dejavu-core
           install -d -m 700 "$RUNNER_TEMP/frame-rust-runtime"
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/frame-rust-runtime" >> "$GITHUB_ENV"
           # Mesa's ICD filename varies between distribution releases.

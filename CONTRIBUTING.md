@@ -14,8 +14,8 @@ cargo xtask ci
 
 `cargo xtask ci` runs formatting (`cargo fmt --all -- --check`), strict Clippy (`--workspace --all-targets -- -D warnings`), and the full workspace test suite (`cargo test --workspace`). Pull requests should pass all three checks.
 
-For experimental Linux headless development, see [Linux setup](docs/linux.md).
-On Linux, `cargo xtask ci` runs Clippy and tests for the supported packages using the committed lockfile. The Windows-only UI and web crates remain workspace members.
+For Linux development, see [Linux setup](docs/linux.md).
+On Linux, `cargo xtask ci` runs the same checks on the whole workspace using the committed lockfile (`--locked`).
 
 ## Pull Request Workflow
 

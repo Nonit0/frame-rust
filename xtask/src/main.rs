@@ -50,23 +50,8 @@ fn run_tests() -> Result<(), ()> {
 fn append_package_selection(args: &mut Vec<&str>) {
     if cfg!(target_os = "linux") {
         args.push("--locked");
-        // Only the platform-neutral and headless crates support Linux.
-        for package in [
-            "frame-pkg",
-            "frame-scene",
-            "frame-script",
-            "frame-render",
-            "frame-audio",
-            "frame-video",
-            "frame-desktop-host",
-            "frame-tools",
-            "xtask",
-        ] {
-            args.extend(["-p", package]);
-        }
-    } else {
-        args.push("--workspace");
     }
+    args.push("--workspace");
 }
 
 fn run_cargo(args: &[&str]) -> Result<(), ()> {
@@ -81,8 +66,8 @@ fn run_cargo(args: &[&str]) -> Result<(), ()> {
 fn print_help() {
     let (clippy_help, test_help) = if cfg!(target_os = "linux") {
         (
-            "Run strict Clippy on Linux-supported packages (--locked)",
-            "Run tests for Linux-supported packages (--locked)",
+            "Run strict Clippy on the workspace (--locked)",
+            "Run tests for the workspace (--locked)",
         )
     } else {
         (
