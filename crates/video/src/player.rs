@@ -204,7 +204,7 @@ pub struct VideoPlaybackStats {
 
 /// One hardware-accelerated `libmpv` video player attached to a monitor's embedded `HWND`.
 ///
-/// On Linux the player draws from its own thread into the Wayland window it was attached to
+/// On Linux the player draws from its own thread into the window it was attached to
 /// (`VideoPlayer::attach_to_window`): that window must outlive the player, so always drop the
 /// player before the window or the desktop host. Dropping the player joins its render thread.
 pub struct VideoPlayer {
@@ -224,11 +224,11 @@ impl VideoPlayer {
     /// Creates a player drawing into `window`, sized `width` x `height` physical pixels.
     ///
     /// On Windows the Win32 handle is forwarded to [`Self::attach_to_hwnd`] (the size is unused:
-    /// mpv follows the window). On Linux, Wayland handles select the libmpv render API on EGL:
-    /// a render thread draws into the window's `wl_surface`.
+    /// mpv follows the window). On Linux, Wayland and XCB handles select the libmpv render API
+    /// on EGL: a render thread draws into the window.
     ///
     /// **Window lifetime (a documented contract, not enforced by the type system):** on Linux the
-    /// player keeps raw pointers to the window's `wl_surface` and `wl_display` in its render
+    /// player keeps raw pointers to the window and its display connection in its render
     /// thread, so the window (and the connection it belongs to) must outlive the player. Drop
     /// the player first; dropping it stops and joins the render thread.
     ///

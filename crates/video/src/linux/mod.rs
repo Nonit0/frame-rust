@@ -1,17 +1,17 @@
-//! Linux video backend: libmpv render API drawing through EGL into a Wayland wallpaper window.
+//! Linux video backend: libmpv render API drawing through EGL into the wallpaper window.
 //!
-//! Wayland has no `wid` embedding, so mpv runs with `vo=libmpv` and a render context
+//! Wayland has no `wid` embedding and X11 would bring mpv's own input handling with it, so mpv runs with `vo=libmpv` and a render context
 //! ([`render`]) that draws into an EGL window surface ([`egl`]) created on the wallpaper's
-//! `wl_surface`. This module applies the mpv option set and starts the render thread.
+//! `wl_surface` or X11 window. This module applies the mpv option set and starts the render thread.
 
 mod egl;
 mod render;
 
-use std::ffi::c_void;
 use std::sync::Arc;
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
+use egl::NativeTarget;
 pub(crate) use render::RenderThread;
 
 use crate::error::{Result, VideoError};
@@ -73,8 +73,8 @@ fn render_api_version_supported(major: u64, _minor: u64) -> bool {
     major >= MIN_RENDER_API_MAJOR
 }
 
-/// Extracts the `wl_display*` and `wl_surface*` from raw window handles.
-fn wayland_pointers<W>(window: &W) -> Result<(*mut c_void, *mut c_void)>
+/// Extracts the native window from raw window handles.
+fn native_target<W>(window: &W) -> Result<NativeTarget>
 where
     W: HasWindowHandle + HasDisplayHandle + ?Sized,
 {
@@ -82,15 +82,26 @@ where
         .display_handle()
         .map_err(|e| VideoError::Render(format!("no display handle: {e}")))?
         .as_raw();
-    let surface = window
+    let window = window
         .window_handle()
         .map_err(|e| VideoError::Render(format!("no window handle: {e}")))?
         .as_raw();
-    match (display, surface) {
+    match (display, window) {
         (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(surface)) => {
-            Ok((display.display.as_ptr(), surface.surface.as_ptr()))
+            Ok(NativeTarget::Wayland {
+                display: display.display,
+                surface: surface.surface,
+            })
         }
-        _ => Err(VideoError::Unsupported("non-Wayland window handle")),
+        (RawDisplayHandle::Xcb(display), RawWindowHandle::Xcb(window)) => Ok(NativeTarget::Xcb {
+            connection: display
+                .connection
+                .ok_or(VideoError::Unsupported("X11 window without a connection"))?,
+            screen: display.screen,
+            window: window.window.get(),
+            visual: window.visual_id.map(std::num::NonZeroU32::get),
+        }),
+        _ => Err(VideoError::Unsupported("window handle of this kind")),
     }
 }
 
@@ -98,7 +109,7 @@ where
 ///
 /// # Safety
 ///
-/// The window behind `window` (its `wl_surface` and `wl_display`) must outlive the returned
+/// The window behind `window` and its display connection must outlive the returned
 /// thread handle, which is also true of the mpv handle: both must be dropped before the window.
 pub(crate) unsafe fn attach<W>(
     lib: &Arc<MpvLibrary>,
@@ -117,7 +128,7 @@ where
     if lib.render_api().is_none() {
         return Err(VideoError::Unsupported("libmpv render API"));
     }
-    let (wl_display, wl_surface) = wayland_pointers(window)?;
+    let target = native_target(window)?;
     let handle = lib.create_handle()?;
 
     for (opt, val) in TUNING_OPTIONS {
@@ -151,11 +162,9 @@ where
     // SAFETY: `handle` is initialized. The render thread is joined when the `RenderThread` value
     // is dropped, including on `start`'s error paths (`Drop`), and `handle` is dropped after it:
     // here on error (locals drop in reverse order of declaration) and in `VideoPlayer` through its
-    // field order (`render` before `handle`). The Wayland pointers come from the caller's window,
+    // field order (`render` before `handle`). The native handles come from the caller's window,
     // which must outlive both (see this function's contract).
-    let render = unsafe {
-        RenderThread::start(lib, handle.as_raw(), wl_display, wl_surface, width, height)
-    }?;
+    let render = unsafe { RenderThread::start(lib, handle.as_raw(), target, width, height) }?;
     Ok((handle, render))
 }
 

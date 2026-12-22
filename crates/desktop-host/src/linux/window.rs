@@ -39,10 +39,7 @@ use super::backend::BackendKind;
 use super::layer_shell;
 use super::monitor::buffer_size;
 use super::wayland::WaylandState;
-use crate::{
-    DesktopEmbedTarget, DesktopHostError, EmbeddedWindowInspection, MonitorInfo, PixelRect, Result,
-    SurfaceCompositionHint,
-};
+use crate::{DesktopHostError, MonitorInfo, PixelRect, Result};
 
 /// Wayland `app_id` every wallpaper toplevel carries; the shell extension matches on it.
 pub(crate) const WALLPAPER_APP_ID: &str = "io.github.frame_rust.Wallpaper";
@@ -209,7 +206,7 @@ impl WindowRole {
 /// Created by the desktop host, which owns the Wayland event queue. Drop destroys the
 /// shell role and surface; any `wgpu::Surface` made from this window must be dropped first.
 #[derive(Debug)]
-pub struct WallpaperWindow {
+pub(crate) struct WaylandWindow {
     window: WindowRole,
     connection: Connection,
     shared: Arc<WindowShared>,
@@ -217,7 +214,7 @@ pub struct WallpaperWindow {
     monitor: MonitorInfo,
 }
 
-impl WallpaperWindow {
+impl WaylandWindow {
     /// Creates the shell role for `monitor` and performs the single initial commit.
     ///
     /// The window stays unmapped until the renderer presents its first frame.
@@ -283,34 +280,6 @@ impl WallpaperWindow {
         })
     }
 
-    /// Always returns `Err(Unsupported("wallpaper window"))`: on Linux the desktop host creates
-    /// windows itself.
-    pub fn create_embedded(
-        monitor: MonitorInfo,
-        target: &DesktopEmbedTarget,
-        composition_hint: SurfaceCompositionHint,
-    ) -> Result<Self> {
-        Self::create_embedded_with_visibility(monitor, target, composition_hint, true)
-    }
-
-    /// Always returns `Err(Unsupported("wallpaper window"))`: on Linux the desktop host creates
-    /// windows itself.
-    pub fn create_embedded_with_visibility(
-        monitor: MonitorInfo,
-        target: &DesktopEmbedTarget,
-        composition_hint: SurfaceCompositionHint,
-        visible: bool,
-    ) -> Result<Self> {
-        let _ = (monitor, target, composition_hint, visible);
-        Err(DesktopHostError::Unsupported("wallpaper window"))
-    }
-
-    /// Returns `0`: Wayland windows have no integer handle.
-    #[must_use]
-    pub fn hwnd_isize(&self) -> isize {
-        0
-    }
-
     /// Returns the monitor metadata associated with this window.
     ///
     /// The bounds size is the window's physical size as of the last [`Self::sync`].
@@ -324,23 +293,6 @@ impl WallpaperWindow {
     pub fn local_rect(&self) -> PixelRect {
         let (width, height) = self.physical_size();
         PixelRect::new(0, 0, width as i32, height as i32)
-    }
-
-    /// Always returns `Err(Unsupported("GDI fill"))`: GDI is Windows-only.
-    pub fn fill_solid_gdi(&self, r: u8, g: u8, b: u8) -> Result<()> {
-        let _ = (r, g, b);
-        Err(DesktopHostError::Unsupported("GDI fill"))
-    }
-
-    /// Reports the window's own view of its state; Wayland exposes no parent or Z-order.
-    #[must_use]
-    pub fn inspect_live_state(&self) -> EmbeddedWindowInspection {
-        EmbeddedWindowInspection {
-            hwnd: self.hwnd_isize(),
-            parent: None,
-            prev_in_z_order: None,
-            screen_rect: Some(self.local_rect()),
-        }
     }
 
     /// Returns the scale in 1/120 units the swapchain is sized with.
@@ -414,7 +366,7 @@ impl WallpaperWindow {
     }
 }
 
-impl Drop for WallpaperWindow {
+impl Drop for WaylandWindow {
     /// Destroys the scale and viewport objects before the shell role and its surface go away.
     fn drop(&mut self) {
         if let Some(fractional_scale) = self.fractional_scale.take() {
@@ -426,7 +378,7 @@ impl Drop for WallpaperWindow {
     }
 }
 
-impl HasWindowHandle for WallpaperWindow {
+impl HasWindowHandle for WaylandWindow {
     fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
         let surface = NonNull::new(self.window.wl_surface().id().as_ptr().cast::<c_void>())
             .ok_or(HandleError::Unavailable)?;
@@ -437,7 +389,7 @@ impl HasWindowHandle for WallpaperWindow {
     }
 }
 
-impl HasDisplayHandle for WallpaperWindow {
+impl HasDisplayHandle for WaylandWindow {
     fn display_handle(&self) -> std::result::Result<DisplayHandle<'_>, HandleError> {
         let display = NonNull::new(self.connection.backend().display_ptr().cast::<c_void>())
             .ok_or(HandleError::Unavailable)?;
@@ -663,7 +615,7 @@ mod tests {
         println!("layer shell advertised: {}", state.has_layer_shell());
         let qh = queue.handle();
         let mut window =
-            WallpaperWindow::create(&mut state, &qh, &conn, monitor, BackendKind::GnomeShell)
+            WaylandWindow::create(&mut state, &qh, &conn, monitor, BackendKind::GnomeShell)
                 .expect("create");
         for _ in 0..5 {
             queue.roundtrip(&mut state).expect("roundtrip");

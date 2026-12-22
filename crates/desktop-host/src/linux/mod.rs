@@ -1,7 +1,8 @@
-//! Linux desktop host: the Wayland counterpart of the Windows `DesktopHost` public API.
+//! Linux desktop host: the Wayland and X11 counterpart of the Windows `DesktopHost` public API.
 //!
-//! [`DesktopHost`], [`WallpaperWindow`], [`DesktopEmbedTarget`] and [`enumerate_monitors`] are
-//! real (see `host.rs`, `window.rs`, `monitor.rs`). Windows-only pieces that have no Linux
+//! [`DesktopHost`] picks the display server (`session.rs`) and forwards to the Wayland host
+//! (`host.rs`, `window.rs`, `monitor.rs`) or to the X11 host (`x11/`). [`WallpaperWindow`] wraps
+//! the window of either one (`wallpaper.rs`). Windows-only pieces that have no Linux
 //! meaning (the system tray, application wallpapers, the synthetic 24H2 host) remain
 //! **uninhabited** placeholders in `unsupported.rs`: a private `std::convert::Infallible` field,
 //! a constructor returning [`DesktopHostError::Unsupported`], and `match self.never {}` bodies.
@@ -12,19 +13,27 @@ mod gnome;
 mod host;
 mod layer_shell;
 mod monitor;
+mod process;
+mod session;
 mod unsupported;
+mod wallpaper;
 mod wayland;
 mod window;
+mod x11;
 
 use std::ffi::c_void;
 use std::fmt;
 
 use crate::{DesktopHostError, Result};
 
-pub use host::DesktopHost;
-pub use monitor::enumerate_monitors;
+pub use process::{
+    lower_process_priority_below_normal, lower_process_tree_priority_below_normal,
+    signal_named_event, trim_process_tree_working_sets, trim_process_working_set,
+};
+pub use session::{DesktopHost, enumerate_monitors};
 pub use unsupported::{EmbeddedAppWallpaper, Synthetic24h2Host, SystemTrayIcon};
-pub use window::WallpaperWindow;
+pub use wallpaper::WallpaperWindow;
+pub use x11::poll_left_mouse_button;
 
 /// Embedding strategy a Linux desktop host can use to place wallpaper windows behind the shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +42,8 @@ pub enum EmbeddingMode {
     GnomeShellExtension,
     /// A `wlr-layer-shell` background-layer surface on wlroots-style compositors.
     WlrLayerShell,
+    /// A `_NET_WM_WINDOW_TYPE_DESKTOP` window kept below the file manager's icon window on X11.
+    X11Desktop,
 }
 
 /// Opaque native window handle standing in for the Win32 `HWND` field type on Linux.
@@ -73,7 +84,7 @@ impl DesktopHierarchySnapshot {
 
 impl fmt::Display for DesktopHierarchySnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Wayland desktop host, backend: {}", self.backend)
+        write!(f, "Linux desktop host, backend: {}", self.backend)
     }
 }
 
@@ -100,33 +111,10 @@ pub fn refresh_desktop_surface(parent_hwnd: NativeWindowHandle) {
     let _ = parent_hwnd;
 }
 
-/// Returns `(false, false)`: global left-button polling is not available on Linux yet.
-#[must_use]
-pub fn poll_left_mouse_button() -> (bool, bool) {
-    (false, false)
-}
-
 /// Returns `false`: DPI awareness is a Windows process setting with no Linux counterpart.
 pub fn enable_per_monitor_dpi_awareness() -> bool {
     false
 }
-
-/// No-op: the ready-signal mechanism for Linux workers is decided in a later slice.
-pub fn signal_named_event(name: &str) {
-    let _ = name;
-}
-
-/// No-op: working-set trimming is a Windows memory-manager hint.
-pub fn trim_process_working_set() {}
-
-/// No-op: working-set trimming is a Windows memory-manager hint.
-pub fn trim_process_tree_working_sets() {}
-
-/// No-op: priority lowering is decided in a later slice.
-pub fn lower_process_priority_below_normal() {}
-
-/// No-op: priority lowering is decided in a later slice.
-pub fn lower_process_tree_priority_below_normal() {}
 
 #[cfg(test)]
 mod tests {
@@ -137,7 +125,7 @@ mod tests {
     fn snapshot_names_the_backend() {
         assert_eq!(
             DesktopHierarchySnapshot::new("GNOME Shell extension").to_string(),
-            "Wayland desktop host, backend: GNOME Shell extension"
+            "Linux desktop host, backend: GNOME Shell extension"
         );
     }
 

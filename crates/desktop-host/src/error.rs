@@ -29,6 +29,8 @@ pub enum DesktopHostError {
     GnomeExtensionMissing,
     /// A Wayland connection, protocol or dispatch step failed.
     Wayland(String),
+    /// An X11 connection or request failed.
+    X11(String),
 }
 
 impl fmt::Display for DesktopHostError {
@@ -54,6 +56,7 @@ impl fmt::Display for DesktopHostError {
                 "frame-rust GNOME Shell extension is not installed or not enabled: see docs/linux/GNOME.md"
             ),
             Self::Wayland(reason) => write!(f, "Wayland error: {reason}"),
+            Self::X11(reason) => write!(f, "X11 error: {reason}"),
         }
     }
 }

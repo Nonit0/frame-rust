@@ -1,9 +1,10 @@
-//! EGL setup on a Wayland surface for the libmpv render API.
+//! EGL setup on a Wayland surface or an X11 window for the libmpv render API.
 //!
 //! `libEGL` is loaded at runtime through `khronos-egl` (`dynamic` feature) and
 //! `libwayland-egl.so.1` through `libloading`, so no EGL or `wayland-egl` development package
-//! is needed to build. An [`EglWindow`] owns a `wl_egl_window`, an EGL window surface and an
-//! OpenGL context; it is created, made current, used and dropped on the render thread only.
+//! is needed to build. An [`EglWindow`] owns an EGL window surface and an OpenGL context (and a
+//! `wl_egl_window` on Wayland); it is created, made current, used and dropped on the render
+//! thread only.
 
 use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
@@ -16,6 +17,47 @@ use crate::error::{Result, VideoError};
 
 /// `EGL_PLATFORM_WAYLAND_KHR` from `EGL_KHR_platform_wayland` / EGL 1.5.
 const EGL_PLATFORM_WAYLAND_KHR: egl::Enum = 0x31D8;
+/// `EGL_PLATFORM_XCB_EXT` from `EGL_EXT_platform_xcb`.
+const EGL_PLATFORM_XCB_EXT: egl::Enum = 0x31DC;
+/// `EGL_PLATFORM_XCB_SCREEN_EXT` from `EGL_EXT_platform_xcb`.
+const EGL_PLATFORM_XCB_SCREEN_EXT: egl::Attrib = 0x31DE;
+
+/// Native window a video is drawn into, as raw handles.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NativeTarget {
+    /// `wl_display*` and `wl_surface*` of one Wayland connection.
+    Wayland {
+        /// `wl_display*`.
+        display: NonNull<c_void>,
+        /// `wl_surface*`.
+        surface: NonNull<c_void>,
+    },
+    /// An X11 window seen from an `xcb_connection_t*`.
+    Xcb {
+        /// `xcb_connection_t*`.
+        connection: NonNull<c_void>,
+        /// Screen number on that connection.
+        screen: c_int,
+        /// Window id.
+        window: u32,
+        /// Visual the window was created with; the EGL config must match it.
+        visual: Option<u32>,
+    },
+}
+
+// SAFETY: The pointers are only handles. Wayland and xcb connections are thread-safe, and
+// whoever creates a target guarantees that they outlive its users (see `RenderThread::start`).
+unsafe impl Send for NativeTarget {}
+
+impl NativeTarget {
+    /// The connection pointer, which identifies the EGL display.
+    const fn display_ptr(self) -> *mut c_void {
+        match self {
+            Self::Wayland { display, .. } => display.as_ptr(),
+            Self::Xcb { connection, .. } => connection.as_ptr(),
+        }
+    }
+}
 
 /// `wl_egl_window_create(struct wl_surface*, int, int)`.
 type FnWindowCreate = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> *mut c_void;
@@ -64,14 +106,14 @@ impl WaylandEglLib {
     }
 }
 
-/// The `EGLDisplay` of one `wl_display`, shared by every [`EglWindow`] on that connection.
+/// The `EGLDisplay` of one native connection, shared by every [`EglWindow`] on that connection.
 ///
 /// EGL hands out one display handle per native display, and `eglTerminate` invalidates it for
 /// everyone, so it is reference counted: the last window to go away terminates it.
 struct SharedDisplay {
     egl: egl::DynamicInstance<egl::EGL1_5>,
     display: egl::Display,
-    /// The `wl_display` pointer this display was created for (the registry key).
+    /// The connection pointer this display was created for (the registry key).
     key: usize,
 }
 
@@ -81,18 +123,19 @@ unsafe impl Send for SharedDisplay {}
 // SAFETY: See above; all access goes through thread-safe EGL calls.
 unsafe impl Sync for SharedDisplay {}
 
-/// Live shared displays by `wl_display` pointer. The mutex also serializes creation against the
+/// Live shared displays by connection pointer. The mutex also serializes creation against the
 /// final `eglTerminate`, so a display is never terminated under a new user.
 static DISPLAYS: Mutex<Vec<(usize, Weak<SharedDisplay>)>> = Mutex::new(Vec::new());
 
 impl SharedDisplay {
-    /// Returns the shared display for `wl_display`, creating and initializing it if needed.
+    /// Returns the shared display for `target`'s connection, creating and initializing it if
+    /// needed.
     ///
     /// # Safety
     ///
-    /// `wl_display` must be a live `wl_display*`.
-    unsafe fn acquire(wl_display: *mut c_void) -> Result<Arc<Self>> {
-        let key = wl_display as usize;
+    /// The connection in `target` must be live.
+    unsafe fn acquire(target: NativeTarget) -> Result<Arc<Self>> {
+        let key = target.display_ptr() as usize;
         let mut registry = DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner);
         registry.retain(|(_, weak)| weak.strong_count() > 0);
         if let Some(shared) = registry
@@ -107,11 +150,21 @@ impl SharedDisplay {
         // SAFETY: Loads the system libEGL; the instance is stored in the returned value.
         let egl = unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required() }
             .map_err(|e| render_err("libEGL could not be loaded", &e))?;
-        // SAFETY: Caller guarantees `wl_display` is a live `wl_display*`.
-        let display = unsafe {
-            egl.get_platform_display(EGL_PLATFORM_WAYLAND_KHR, wl_display, &[egl::ATTRIB_NONE])
-        }
-        .map_err(|e| render_err("eglGetPlatformDisplay(wayland)", &e))?;
+        let (platform, attributes) = match target {
+            NativeTarget::Wayland { .. } => (EGL_PLATFORM_WAYLAND_KHR, vec![egl::ATTRIB_NONE]),
+            NativeTarget::Xcb { screen, .. } => (
+                EGL_PLATFORM_XCB_EXT,
+                vec![
+                    EGL_PLATFORM_XCB_SCREEN_EXT,
+                    screen as egl::Attrib,
+                    egl::ATTRIB_NONE,
+                ],
+            ),
+        };
+        // SAFETY: Caller guarantees the connection is live and of the kind `platform` names.
+        let display =
+            unsafe { egl.get_platform_display(platform, target.display_ptr(), &attributes) }
+                .map_err(|e| render_err("eglGetPlatformDisplay", &e))?;
         egl.initialize(display)
             .map_err(|e| render_err("eglInitialize", &e))?;
         let shared = Arc::new(Self { egl, display, key });
@@ -136,98 +189,157 @@ impl Drop for SharedDisplay {
     }
 }
 
-/// An EGL window surface plus OpenGL context on a Wayland `wl_surface`.
+/// The `wl_egl_window` between a `wl_surface` and its EGL surface.
+struct WaylandEglWindow {
+    raw: NonNull<c_void>,
+    lib: WaylandEglLib,
+}
+
+impl WaylandEglWindow {
+    /// # Safety
+    ///
+    /// `surface` must be a live `wl_surface*` that outlives the returned value.
+    unsafe fn create(surface: NonNull<c_void>, width: u32, height: u32) -> Result<Self> {
+        let lib = WaylandEglLib::load()?;
+        // SAFETY: Caller guarantees `surface` is a live `wl_surface*`.
+        let raw = unsafe {
+            (lib.create)(
+                surface.as_ptr(),
+                width.max(1) as c_int,
+                height.max(1) as c_int,
+            )
+        };
+        let raw = NonNull::new(raw)
+            .ok_or_else(|| VideoError::Render("wl_egl_window_create returned null".into()))?;
+        Ok(Self { raw, lib })
+    }
+
+    fn resize(&self, width: u32, height: u32) {
+        // SAFETY: `raw` is the live `wl_egl_window*` owned by `self`.
+        unsafe {
+            (self.lib.resize)(
+                self.raw.as_ptr(),
+                width.max(1) as c_int,
+                height.max(1) as c_int,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+impl Drop for WaylandEglWindow {
+    fn drop(&mut self) {
+        // SAFETY: `raw` is owned by `self`; its EGL surface was destroyed before it.
+        unsafe { (self.lib.destroy)(self.raw.as_ptr()) };
+    }
+}
+
+/// Picks an OpenGL window config with 8-bit colour. On X11 it must use the window's own visual,
+/// or creating the surface fails with `EGL_BAD_MATCH`.
+fn choose_config(
+    egl: &egl::DynamicInstance<egl::EGL1_5>,
+    display: egl::Display,
+    visual: Option<u32>,
+) -> Result<egl::Config> {
+    let render_err = |e: egl::Error| VideoError::Render(format!("eglChooseConfig: {e}"));
+    let attributes = [
+        egl::SURFACE_TYPE,
+        egl::WINDOW_BIT,
+        egl::RENDERABLE_TYPE,
+        egl::OPENGL_BIT,
+        egl::RED_SIZE,
+        8,
+        egl::GREEN_SIZE,
+        8,
+        egl::BLUE_SIZE,
+        8,
+        egl::NONE,
+    ];
+    let count = egl
+        .matching_config_count(display, &attributes)
+        .map_err(render_err)?;
+    let mut configs = Vec::with_capacity(count);
+    egl.choose_config(display, &attributes, &mut configs)
+        .map_err(render_err)?;
+    configs
+        .into_iter()
+        .find(|config| {
+            visual.is_none_or(|visual| {
+                egl.get_config_attrib(display, *config, egl::NATIVE_VISUAL_ID)
+                    .is_ok_and(|id| id as u32 == visual)
+            })
+        })
+        .ok_or_else(|| VideoError::Render("no matching EGL config".into()))
+}
+
+/// An EGL window surface plus OpenGL context on a wallpaper window.
 ///
 /// Not `Send`: it must stay on the thread that creates and uses it.
 pub(crate) struct EglWindow {
     context: egl::Context,
     surface: egl::Surface,
-    wl_window: NonNull<c_void>,
-    wl_egl: WaylandEglLib,
+    /// Present on Wayland only; X11 surfaces follow the size of their window. Dropped after the
+    /// explicit teardown in `Drop::drop`.
+    wayland: Option<WaylandEglWindow>,
     // Last field: dropped after the explicit teardown in `Drop::drop`.
     shared: Arc<SharedDisplay>,
 }
 
 impl EglWindow {
-    /// Creates the EGL objects for `wl_surface` at `width` x `height` pixels (clamped to 1).
+    /// Creates the EGL objects for `target` at `width` x `height` pixels (clamped to 1).
     ///
     /// # Safety
     ///
-    /// `wl_display` and `wl_surface` must be valid `wl_display` / `wl_surface` pointers from the
-    /// same connection, and must stay valid until the returned value is dropped.
-    pub(crate) unsafe fn create(
-        wl_display: *mut c_void,
-        wl_surface: *mut c_void,
-        width: u32,
-        height: u32,
-    ) -> Result<Self> {
+    /// The handles in `target` must be valid, belong to the same connection, and stay valid until
+    /// the returned value is dropped.
+    pub(crate) unsafe fn create(target: NativeTarget, width: u32, height: u32) -> Result<Self> {
         let render_err =
             |what: &str, err: &dyn std::fmt::Display| VideoError::Render(format!("{what}: {err}"));
-        // SAFETY: Caller guarantees `wl_display` is a live `wl_display*`.
-        let shared = unsafe { SharedDisplay::acquire(wl_display) }?;
+        // SAFETY: Caller guarantees the connection is live.
+        let shared = unsafe { SharedDisplay::acquire(target) }?;
         let egl = &shared.egl;
         let display = shared.display;
         egl.bind_api(egl::OPENGL_API)
             .map_err(|e| render_err("eglBindAPI(OpenGL)", &e))?;
-        let config = egl
-            .choose_first_config(
-                display,
-                &[
-                    egl::SURFACE_TYPE,
-                    egl::WINDOW_BIT,
-                    egl::RENDERABLE_TYPE,
-                    egl::OPENGL_BIT,
-                    egl::RED_SIZE,
-                    8,
-                    egl::GREEN_SIZE,
-                    8,
-                    egl::BLUE_SIZE,
-                    8,
-                    egl::NONE,
-                ],
-            )
-            .map_err(|e| render_err("eglChooseConfig", &e))?
-            .ok_or_else(|| VideoError::Render("no matching EGL config".into()))?;
-        // Load libwayland-egl before creating any EGL object, so a missing library leaks nothing.
-        let wl_egl = WaylandEglLib::load()?;
+        let visual = match target {
+            NativeTarget::Wayland { .. } => None,
+            NativeTarget::Xcb { visual, .. } => visual,
+        };
+        let config = choose_config(egl, display, visual)?;
+        // Create the native part before any EGL object, so a missing library leaks nothing.
+        let wayland = match target {
+            NativeTarget::Wayland { surface, .. } => {
+                // SAFETY: Caller guarantees `surface` is a live `wl_surface*` outliving this value.
+                Some(unsafe { WaylandEglWindow::create(surface, width, height) }?)
+            }
+            NativeTarget::Xcb { .. } => None,
+        };
         let context = egl
             .create_context(display, config, None, &[egl::NONE])
             .map_err(|e| render_err("eglCreateContext", &e))?;
-        // Destroys the context again on the error paths below (the `shared` display is released
-        // when it drops).
-        let destroy_context = || {
-            let _ = egl.destroy_context(display, context);
-        };
 
-        // SAFETY: Caller guarantees `wl_surface` is a live `wl_surface*`.
-        let raw_window =
-            unsafe { (wl_egl.create)(wl_surface, width.max(1) as c_int, height.max(1) as c_int) };
-        let Some(wl_window) = NonNull::new(raw_window) else {
-            destroy_context();
-            return Err(VideoError::Render(
-                "wl_egl_window_create returned null".into(),
-            ));
+        // The XCB platform takes a pointer to the window id, read during the call.
+        let mut xcb_window = match target {
+            NativeTarget::Wayland { .. } => 0,
+            NativeTarget::Xcb { window, .. } => window,
         };
-        // SAFETY: `wl_window` is a live `wl_egl_window*` of the platform `display` belongs to.
+        let native = wayland.as_ref().map_or_else(
+            || std::ptr::from_mut(&mut xcb_window).cast::<c_void>(),
+            |window| window.raw.as_ptr(),
+        );
+        // SAFETY: `native` is a live native window of the platform `display` belongs to.
         let surface = unsafe {
-            egl.create_platform_window_surface(
-                display,
-                config,
-                wl_window.as_ptr(),
-                &[egl::ATTRIB_NONE],
-            )
+            egl.create_platform_window_surface(display, config, native, &[egl::ATTRIB_NONE])
         }
         .map_err(|e| {
-            // SAFETY: `wl_window` was just created here and is not used afterwards.
-            unsafe { (wl_egl.destroy)(wl_window.as_ptr()) };
-            destroy_context();
+            let _ = egl.destroy_context(display, context);
             render_err("eglCreatePlatformWindowSurface", &e)
         })?;
         Ok(Self {
             context,
             surface,
-            wl_window,
-            wl_egl,
+            wayland,
             shared,
         })
     }
@@ -262,17 +374,11 @@ impl EglWindow {
             .map_err(|e| VideoError::Render(format!("eglSwapBuffers: {e}")))
     }
 
-    /// Resizes the native window; EGL picks the new size up on the next swap.
+    /// Resizes the native window; EGL picks the new size up on the next swap. X11 surfaces follow
+    /// their window by themselves.
     pub(crate) fn resize(&self, width: u32, height: u32) {
-        // SAFETY: `wl_window` is the live `wl_egl_window*` owned by `self`.
-        unsafe {
-            (self.wl_egl.resize)(
-                self.wl_window.as_ptr(),
-                width.max(1) as c_int,
-                height.max(1) as c_int,
-                0,
-                0,
-            );
+        if let Some(window) = &self.wayland {
+            window.resize(width, height);
         }
     }
 
@@ -292,8 +398,6 @@ impl Drop for EglWindow {
         let _ = egl.make_current(display, None, None, None);
         let _ = egl.destroy_surface(display, self.surface);
         let _ = egl.destroy_context(display, self.context);
-        // SAFETY: The EGL surface is gone, so nothing references the `wl_egl_window` anymore.
-        unsafe { (self.wl_egl.destroy)(self.wl_window.as_ptr()) };
-        // The display itself is terminated by `SharedDisplay::drop` when the last window is gone.
+        // Now that the EGL surface is gone, the `wl_egl_window` field can go too. The display itself is terminated by `SharedDisplay::drop` when the last window is gone.
     }
 }

@@ -412,7 +412,7 @@ pub(crate) fn cmd_run_live2d(args: &[String]) -> Result<(), String> {
     #[cfg(windows)]
     let presentation = format!("{:?}", bundle.gpu.summary().dx12_presentation);
     #[cfg(target_os = "linux")]
-    let presentation = "Wayland";
+    let presentation = "swapchain";
     println!(
         "GPU          : {} ({:?}, present={}, format={:?})",
         bundle.gpu.summary().name,

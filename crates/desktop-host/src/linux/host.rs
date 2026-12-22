@@ -1,12 +1,12 @@
-//! Linux desktop host: one Wayland wallpaper window per monitor plus event reconciliation.
+//! Wayland desktop host: one Wayland wallpaper window per monitor plus event reconciliation.
 //!
-//! [`DesktopHost::new`] checks that the shell backend (the GNOME extension) is present **before**
+//! [`WaylandHost::new`] checks that the shell backend (the GNOME extension) is present **before**
 //! any Wayland window exists, because an unadopted wallpaper toplevel would show up as an
 //! ordinary application window. It then creates one [`WallpaperWindow`] per output and waits for
-//! each first configure. [`DesktopHost::poll_events`] dispatches Wayland events, diffs the
+//! each first configure. [`WaylandHost::poll_events`] dispatches Wayland events, diffs the
 //! outputs against the host's own output-derived monitor cache (never against `window.monitor()`),
 //! maps the extension's cursor reports to snapshots, and reports `quit_requested` when a toplevel
-//! was closed or the connection died. [`DesktopHost::wait_for_events`] waits in short sleeps with
+//! was closed or the connection died. [`WaylandHost::wait_for_events`] waits in short sleeps with
 //! non-blocking reads, never blocking on the shared socket, so it cannot starve the Vulkan
 //! presenter that reads the same `wl_display`.
 //! Wallpaper clicks are ignored (design D10) and every monitor is always [`PauseReason::Active`].
@@ -22,8 +22,8 @@ use wayland_client::{Connection, EventQueue};
 use super::backend::{BackendKind, ShellBackend, create_backend, select_backend};
 use super::gnome::{StageMonitor, apply_primary, cursor_snapshot_from_signal, stage_monitors};
 use super::monitor::monitors_from_state;
+use super::wallpaper::WallpaperWindow;
 use super::wayland::{self, WaylandState};
-use super::window::WallpaperWindow;
 use super::{DesktopEmbedTarget, DesktopHierarchySnapshot, EmbeddingMode, NativeWindowHandle};
 use crate::{
     CursorSnapshot, DesktopHostConfig, DesktopHostError, HostFrameEvents, MonitorInfo,
@@ -32,11 +32,11 @@ use crate::{
 
 /// How long startup (and window re-creation) waits for the first Wayland configure of each window.
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Longest sleep between non-blocking socket checks in [`DesktopHost::wait_for_events`].
+/// Longest sleep between non-blocking socket checks in [`WaylandHost::wait_for_events`].
 const EVENT_WAIT_SLICE: Duration = Duration::from_millis(8);
 
 /// Multi-monitor Wayland desktop host owning one wallpaper window per monitor.
-pub struct DesktopHost {
+pub struct WaylandHost {
     config: DesktopHostConfig,
     target: DesktopEmbedTarget,
     windows: Vec<WallpaperWindow>,
@@ -60,7 +60,7 @@ pub struct DesktopHost {
     conn: Connection,
 }
 
-impl DesktopHost {
+impl WaylandHost {
     /// Connects to the compositor, selects and verifies the shell backend, and creates one
     /// wallpaper window per monitor (or only `config.target_monitor`).
     ///
@@ -99,7 +99,7 @@ impl DesktopHost {
         let qh = queue.handle();
         let mut windows = Vec::with_capacity(monitors.len());
         for monitor in &monitors {
-            windows.push(WallpaperWindow::create(
+            windows.push(WallpaperWindow::create_wayland(
                 &mut state,
                 &qh,
                 &conn,
@@ -334,7 +334,7 @@ impl DesktopHost {
             let first_new = self.windows.len();
             let qh = self.queue.handle();
             for added in &diff.added {
-                self.windows.push(WallpaperWindow::create(
+                self.windows.push(WallpaperWindow::create_wayland(
                     &mut self.state,
                     &qh,
                     &self.conn,
@@ -408,7 +408,7 @@ impl DesktopHost {
     }
 }
 
-impl Drop for DesktopHost {
+impl Drop for WaylandHost {
     /// Destroys the windows (live and retired) first, then flushes so the compositor sees the
     /// teardown.
     fn drop(&mut self) {
@@ -663,7 +663,7 @@ mod tests {
     #[test]
     fn missing_extension_stops_the_host_before_any_wayland_work() {
         let presence_ran = std::cell::Cell::new(false);
-        let result = DesktopHost::new_with(DesktopHostConfig::default(), || {
+        let result = WaylandHost::new_with(DesktopHostConfig::default(), || {
             presence_ran.set(true);
             Err(DesktopHostError::GnomeExtensionMissing)
         });
@@ -680,7 +680,7 @@ mod tests {
             span_all_monitors: true,
             ..DesktopHostConfig::default()
         };
-        let result = DesktopHost::new_with(config, || panic!("presence must not run"));
+        let result = WaylandHost::new_with(config, || panic!("presence must not run"));
         assert!(matches!(
             result,
             Err(DesktopHostError::Unsupported("span mode"))
@@ -845,7 +845,7 @@ mod tests {
                 ..DesktopHostConfig::default()
             };
             for _ in 0..2 {
-                let mut host = DesktopHost::new(config.clone()).expect("host");
+                let mut host = WaylandHost::new(config.clone()).expect("host");
                 assert_eq!(host.embed_target().mode, EmbeddingMode::WlrLayerShell);
                 assert_eq!(host.windows().len(), 1);
                 let window = &host.windows()[0];
@@ -863,7 +863,7 @@ mod tests {
     #[test]
     #[ignore = "needs a Wayland compositor and the D-Bus extension (or a mock) on the session bus"]
     fn host_starts_and_polls_against_live_compositor() {
-        let mut host = DesktopHost::new(DesktopHostConfig::default()).expect("host");
+        let mut host = WaylandHost::new(DesktopHostConfig::default()).expect("host");
         println!("windows: {}", host.windows().len());
         for window in host.windows() {
             println!(

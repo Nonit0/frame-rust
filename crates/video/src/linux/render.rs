@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::egl::EglWindow;
+use super::egl::{EglWindow, NativeTarget};
 use crate::error::{Result, VideoError};
 use crate::mpv_ffi::{
     MPV_RENDER_UPDATE_FRAME, MpvLibrary, MpvOpenglFbo, MpvOpenglInitParams, MpvRenderParam,
@@ -118,12 +118,12 @@ impl RenderContext {
     /// # Safety
     ///
     /// `mpv` must be a live, initialized handle; `egl` must be current on this thread and must
-    /// outlive the returned context; `wl_display` must be the connection's `wl_display*`.
+    /// outlive the returned context; `target` must be the window `egl` was created for.
     unsafe fn create(
         lib: &MpvLibrary,
         mpv: *mut RawMpvHandle,
         egl: &EglWindow,
-        wl_display: *mut c_void,
+        target: NativeTarget,
     ) -> Result<Self> {
         let api = *lib
             .render_api()
@@ -141,9 +141,17 @@ impl RenderContext {
                 kind: render_param::OPENGL_INIT_PARAMS,
                 data: std::ptr::from_mut(&mut init).cast(),
             },
-            MpvRenderParam {
-                kind: render_param::WL_DISPLAY,
-                data: wl_display,
+            // Lets VA-API share frames on Wayland. On X11 it would need an Xlib display, and mpv
+            // copies the frames instead.
+            match target {
+                NativeTarget::Wayland { display, .. } => MpvRenderParam {
+                    kind: render_param::WL_DISPLAY,
+                    data: display.as_ptr(),
+                },
+                NativeTarget::Xcb { .. } => MpvRenderParam {
+                    kind: render_param::INVALID,
+                    data: std::ptr::null_mut(),
+                },
             },
             MpvRenderParam {
                 kind: render_param::INVALID,
@@ -231,8 +239,7 @@ impl Drop for RenderContext {
 struct ThreadInput {
     lib: Arc<MpvLibrary>,
     mpv: usize,
-    wl_display: usize,
-    wl_surface: usize,
+    target: NativeTarget,
     width: u32,
     height: u32,
 }
@@ -249,13 +256,12 @@ impl RenderThread {
     /// # Safety
     ///
     /// `mpv` must be an initialized `mpv_handle*` that stays alive until the returned value has
-    /// been dropped (dropping joins the thread, so it never outlives that drop); `wl_display` /
-    /// `wl_surface` must be valid pointers of one Wayland connection that stay valid until then.
+    /// been dropped (dropping joins the thread, so it never outlives that drop); the handles in
+    /// `target` must be valid and stay so until then.
     pub(crate) unsafe fn start(
         lib: &Arc<MpvLibrary>,
         mpv: *mut RawMpvHandle,
-        wl_display: *mut c_void,
-        wl_surface: *mut c_void,
+        target: NativeTarget,
         width: u32,
         height: u32,
     ) -> Result<Self> {
@@ -266,8 +272,7 @@ impl RenderThread {
         let input = ThreadInput {
             lib: Arc::clone(lib),
             mpv: mpv as usize,
-            wl_display: wl_display as usize,
-            wl_surface: wl_surface as usize,
+            target,
             width,
             height,
         };
@@ -333,17 +338,9 @@ impl Drop for RenderThread {
 
 /// Body of the render thread.
 fn render_main(input: ThreadInput, shared: Arc<RenderShared>, ready: mpsc::Sender<Result<()>>) {
-    let wl_display = input.wl_display as *mut c_void;
-    // SAFETY: `RenderThread::start` documents that the display and surface pointers stay valid
-    // until the thread has finished.
-    let egl = match unsafe {
-        EglWindow::create(
-            wl_display,
-            input.wl_surface as *mut c_void,
-            input.width,
-            input.height,
-        )
-    } {
+    // SAFETY: `RenderThread::start` documents that the native handles stay valid until the thread
+    // has finished.
+    let egl = match unsafe { EglWindow::create(input.target, input.width, input.height) } {
         Ok(egl) => Box::new(egl),
         Err(err) => {
             let _ = ready.send(Err(err));
@@ -357,7 +354,12 @@ fn render_main(input: ThreadInput, shared: Arc<RenderShared>, ready: mpsc::Sende
     // SAFETY: `mpv` is initialized and outlives the thread (start's contract); `egl` is current
     // and boxed (stable address), and is declared before `context`, so it drops after it.
     let context = match unsafe {
-        RenderContext::create(&input.lib, input.mpv as *mut RawMpvHandle, &egl, wl_display)
+        RenderContext::create(
+            &input.lib,
+            input.mpv as *mut RawMpvHandle,
+            &egl,
+            input.target,
+        )
     } {
         Ok(context) => context,
         Err(err) => {
