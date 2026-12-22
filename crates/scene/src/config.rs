@@ -440,7 +440,8 @@ impl Default for AppSettings {
             pause_on_fullscreen: true,
             pause_on_maximized: true,
             pause_on_battery_saver: true,
-            pause_on_battery: false,
+            // Linux has no battery saver on every desktop, so running on battery pauses by default.
+            pause_on_battery: cfg!(target_os = "linux"),
             pause_free_memory: false,
             mute_on_other_audio: false,
             display_mode: "per_monitor".to_string(),
