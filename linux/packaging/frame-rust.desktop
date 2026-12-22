@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=frame-rust
+Comment=Live wallpapers
+Comment[es]=Fondos de escritorio animados
+Exec=frame-rust
+Icon=frame-rust
+Terminal=false
+Categories=Utility;
+StartupWMClass=frame-rust

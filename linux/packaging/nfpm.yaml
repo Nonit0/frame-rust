@@ -1,0 +1,86 @@
+# Packages a release build: scripts/package-linux.sh
+name: frame-rust
+arch: amd64
+platform: linux
+version: ${VERSION}
+version_schema: none
+release: ${RELEASE}
+section: utils
+maintainer: Nonit0 <216939936+Nonit0@users.noreply.github.com>
+description: |
+  Live wallpapers: Wallpaper Engine scenes, Live2D, video and web pages.
+  Linux build of a modified version of frame-rust by Ali Umut Idiz and contributors.
+homepage: https://github.com/Nonit0/frame-rust
+license: GPL-3.0-only
+contents:
+  - src: target/release/frame-ui
+    dst: /usr/lib/frame-rust/frame-ui
+    file_info: { mode: 0755 }
+  - src: target/release/frame-tools
+    dst: /usr/lib/frame-rust/frame-tools
+    file_info: { mode: 0755 }
+  - src: /usr/lib/frame-rust/frame-ui
+    dst: /usr/bin/frame-rust
+    type: symlink
+  - src: /usr/lib/frame-rust/frame-tools
+    dst: /usr/bin/frame-tools
+    type: symlink
+  - src: linux/packaging/frame-rust.desktop
+    dst: /usr/share/applications/frame-rust.desktop
+  - src: crates/ui/assets/logo.png
+    dst: /usr/share/icons/hicolor/256x256/apps/frame-rust.png
+  - src: linux/gnome-shell-extension/frame-rust@zamiul-rashid.github.io/
+    dst: /usr/share/gnome-shell/extensions/frame-rust@zamiul-rashid.github.io/
+    type: tree
+  - src: LICENSE
+    dst: /usr/share/doc/frame-rust/copyright
+    packager: deb
+  - src: LICENSE
+    dst: /usr/share/licenses/frame-rust/LICENSE
+    packager: rpm
+  - src: LICENSE
+    dst: /usr/share/licenses/frame-rust/LICENSE
+    packager: archlinux
+  - src: THIRD_PARTY_NOTICES.txt
+    dst: /usr/share/doc/frame-rust/THIRD_PARTY_NOTICES.txt
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.35)
+      - libasound2 | libasound2t64
+      - libgtk-3-0 | libgtk-3-0t64
+      - libwebkit2gtk-4.1-0
+      - libwayland-client0
+      - libegl1
+      - libvulkan1
+    recommends:
+      - libmpv2
+      - libgtk-layer-shell0
+      - mesa-vulkan-drivers
+    suggests:
+      - yt-dlp
+      - ffmpeg
+  rpm:
+    # Library names, because Fedora and openSUSE name the packages differently.
+    depends:
+      - libasound.so.2()(64bit)
+      - libgtk-3.so.0()(64bit)
+      - libwebkit2gtk-4.1.so.0()(64bit)
+      - libwayland-client.so.0()(64bit)
+      - libEGL.so.1()(64bit)
+      - libvulkan.so.1()(64bit)
+    recommends:
+      - libmpv.so.2()(64bit)
+      - libgtk-layer-shell.so.0()(64bit)
+    suggests:
+      - yt-dlp
+  archlinux:
+    depends:
+      - alsa-lib
+      - gtk3
+      - webkit2gtk-4.1
+      - wayland
+      - libglvnd
+      - vulkan-icd-loader
+      - mpv
+      - gtk-layer-shell
