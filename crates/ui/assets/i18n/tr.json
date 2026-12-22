@@ -630,5 +630,22 @@
   "yt.upToRes": "En fazla {height}p",
   "yt.urlLabel": "YouTube Video Bağlantısı",
   "yt.urlPlaceholder": "https://www.youtube.com/watch?v=...  veya  https://youtu.be/...",
-  "yt.working": "Çalışıyor…"
+  "yt.working": "Çalışıyor…",
+  "inspector.openFolderTitle.linux": "Dosya yöneticisinde aç",
+  "music.subtitle.linux": "Spotify'a veya MPRIS destekleyen herhangi bir oynatıcıya yerel albüm kapağıyla tepki veren, düşük güç tüketen yerel duvar kağıdı. Ağ isteği yapmaz ve tarayıcı motoru başlatmaz.",
+  "music.vizToggleHint.linux": "Kapatıldığında, en düşük CPU kullanımı için ses yakalama ve FFT analizi tamamen durdurulur.",
+  "music.showArtHint.linux": "Oynatıcının sağladığı kapak görselini gösterir (harici kapak araması yapılmaz).",
+  "music.disclaimer.linux": "Oturum D-Bus'ı üzerindeki MPRIS ve isteğe bağlı PulseAudio veya PipeWire yakalama ile %100 yerel çalışır. Hesap girişi, API anahtarı veya harici kapak/şarkı sözü araması kullanılmaz.",
+  "ob.startWindows.linux": "Oturum açılışında başlat",
+  "settings.startWindows.linux": "Oturum açılışında başlat",
+  "settings.appRulePlaceholder.linux": "ör. firefox, obs, vlc",
+  "toast.autostartEnabled.linux": "Oturum açılışında başlatma etkinleştirildi",
+  "toast.autostartDisabled.linux": "Oturum açılışında başlatma devre dışı bırakıldı",
+  "yt.libmpvMissing.linux": "libmpv.so.2 bulunamadı (İndirme çalışır; Doğrudan Akış için libmpv gerekir).",
+  "yt.libmpvNote.linux": "Doğrudan akış için <code>libmpv.so.2</code> gerekir (bulunamadı; Debian, Ubuntu ve Mint'te <code>libmpv2</code> paketindedir). Daha kısa videolar için <strong>İndir ve Kaydet</strong> seçeneğini kullanabilirsiniz.",
+  "yt.toolMissingDetail.linux": "yt-dlp'yi pipx, paket yöneticiniz veya GitHub Releases ile yükleyin, PATH üzerinde olduğundan emin olun ya da FRAME_YTDLP_PATH ayarlayın, ardından Araçları Yeniden Kontrol Et'e tıklayın. frame-rust, yt-dlp içermez.",
+  "yt.downloadFromGithubTitle.linux": "Resmi yt-dlp GitHub Sürümleri sayfasını aç",
+  "settings.quickFirefoxLinux": "firefox · Çalışmaya Devam Et",
+  "settings.quickObsLinux": "obs · Duraklat",
+  "settings.quickVlcLinux": "vlc · Sesi Kapat"
 }

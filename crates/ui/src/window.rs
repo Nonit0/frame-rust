@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
-use serde::Serialize;
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
 };
@@ -45,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR};
 
+use crate::accent::{WindowsAccentPalette, accent_from_rgb};
 use crate::i18n::tr_or;
 use crate::protocol::APP_LOGO_PNG;
 
@@ -55,20 +55,6 @@ const MIN_WINDOW_HEIGHT: i32 = 640;
 const DWMWCP_ROUND_VAL: u32 = 2;
 const DWMSBT_MAINWINDOW_VAL: u32 = 2;
 const WA_INACTIVE: usize = 0;
-
-/// Windows system accent color palette adapted for dark-mode WinUI 3 readability.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WindowsAccentPalette {
-    /// Primary dark-mode accent hex (e.g. `#60cdff`).
-    pub base: String,
-    /// Hover / pressed accent hex.
-    pub hover: String,
-    /// Subtle translucent background tint (`rgba(...)`).
-    pub subtle: String,
-    /// High-contrast foreground text color on filled accent buttons (`#0b0b0b` or `#ffffff`).
-    pub text_on_accent: String,
-}
 
 /// Lifecycle sync event emitted by [`UiWindow`] for the hosted WebView2 controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,12 +246,6 @@ impl UiWindow {
         *self.state.live_resize.borrow_mut() = None;
     }
 
-    /// Returns the raw Win32 `HWND` for modal child dialogs (e.g. folder picker).
-    #[must_use]
-    pub fn raw_hwnd(&self) -> HWND {
-        self.hwnd
-    }
-
     /// Returns the physical client area `(width, height)` in pixels.
     #[must_use]
     pub fn client_size(&self) -> (u32, u32) {
@@ -351,6 +331,19 @@ impl UiWindow {
                 WindowSyncEvent::VisibleSized(w, h)
             }
         }
+    }
+}
+
+impl UiWindow {
+    /// Builds `builder`'s web view as a child filling this window.
+    pub fn build_webview(&self, builder: wry::WebViewBuilder<'_>) -> wry::Result<wry::WebView> {
+        builder.build_as_child(self)
+    }
+
+    /// Owner for modal dialogs.
+    #[must_use]
+    pub fn dialog_owner(&self) -> HWND {
+        self.hwnd
     }
 }
 
@@ -550,50 +543,11 @@ pub fn read_windows_accent_palette() -> WindowsAccentPalette {
         let r = ((color >> 16) & 0xFF) as f32;
         let g = ((color >> 8) & 0xFF) as f32;
         let b = (color & 0xFF) as f32;
-        // Skip muddy near-gray or near-black accents so dark-mode UI remains crisp.
-        let max_c = r.max(g).max(b);
-        let min_c = r.min(g).min(b);
-        if max_c - min_c >= 24.0 && max_c >= 48.0 {
-            return build_dark_mode_accent(r, g, b);
+        if let Some(palette) = accent_from_rgb(r, g, b) {
+            return palette;
         }
     }
-    WindowsAccentPalette {
-        base: "#60cdff".to_string(),
-        hover: "#7ad6ff".to_string(),
-        subtle: "rgba(96, 205, 255, 0.14)".to_string(),
-        text_on_accent: "#081018".to_string(),
-    }
-}
-
-fn build_dark_mode_accent(r: f32, g: f32, b: f32) -> WindowsAccentPalette {
-    // Lift dark-mode accent luminance toward WinUI 3's `SystemAccentColorLight2` (~0.62–0.78).
-    let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
-    let lift = if luma < 0.58 {
-        ((0.64 - luma) / (1.0 - luma).max(0.05)).clamp(0.0, 0.55)
-    } else {
-        0.0
-    };
-    let lr = (r + (255.0 - r) * lift).round().clamp(0.0, 255.0) as u8;
-    let lg = (g + (255.0 - g) * lift).round().clamp(0.0, 255.0) as u8;
-    let lb = (b + (255.0 - b) * lift).round().clamp(0.0, 255.0) as u8;
-
-    let hr = (lr as f32 + (255.0 - lr as f32) * 0.14).round().min(255.0) as u8;
-    let hg = (lg as f32 + (255.0 - lg as f32) * 0.14).round().min(255.0) as u8;
-    let hb = (lb as f32 + (255.0 - lb as f32) * 0.14).round().min(255.0) as u8;
-
-    let final_luma = (0.2126 * lr as f32 + 0.7152 * lg as f32 + 0.0722 * lb as f32) / 255.0;
-    let text_on_accent = if final_luma > 0.52 {
-        "#0b0d10".to_string()
-    } else {
-        "#ffffff".to_string()
-    };
-
-    WindowsAccentPalette {
-        base: format!("#{lr:02x}{lg:02x}{lb:02x}"),
-        hover: format!("#{hr:02x}{hg:02x}{hb:02x}"),
-        subtle: format!("rgba({lr}, {lg}, {lb}, 0.15)"),
-        text_on_accent,
-    }
+    WindowsAccentPalette::default()
 }
 
 impl HasWindowHandle for UiWindow {
@@ -756,11 +710,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn derives_readable_dark_mode_accent_palette() {
-        let p = build_dark_mode_accent(0.0, 120.0, 212.0);
-        assert!(p.base.starts_with('#') && p.base.len() == 7);
-        assert!(p.hover.starts_with('#') && p.hover.len() == 7);
-        assert!(p.subtle.starts_with("rgba("));
+    fn reads_system_accent_and_decodes_icon() {
         let sys = read_windows_accent_palette();
         assert!(sys.base.starts_with('#'));
         let icon = OwnedIcon::from_png(APP_LOGO_PNG, 32);

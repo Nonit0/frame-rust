@@ -12,6 +12,7 @@
 //! Scraped sources are for personal use only: respect each site's terms and do not redistribute.
 
 use std::collections::BTreeSet;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::fs;
 use std::io::Write;
@@ -21,6 +22,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(windows)]
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
     WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
@@ -30,6 +32,7 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts,
 };
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
 const USER_AGENT: &str = concat!(
@@ -140,9 +143,7 @@ pub struct ExternalSourcePageResult {
 /// Base directory storing wallpapers downloaded from free keyless external sources.
 #[must_use]
 pub fn external_downloads_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = frame_scene::local_data_dir();
     base.join("frame-rust").join("downloads")
 }
 
@@ -1237,8 +1238,10 @@ fn empty_external_page(source: &str, page: u32) -> ExternalSourcePageResult {
 
 // ── Native Windows WinHttp Transport (RAII, Zero Extra Crates) ───────────────
 
+#[cfg(windows)]
 struct WinHttpHandle(*mut c_void);
 
+#[cfg(windows)]
 impl Drop for WinHttpHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -1300,6 +1303,7 @@ where
     http_get_stream_with_redirect(host, path, max_bytes, true, &mut on_chunk)
 }
 
+#[cfg(windows)]
 fn http_get_stream_with_redirect<F>(
     host: &str,
     path: &str,
@@ -1339,6 +1343,28 @@ where
     }
 }
 
+#[cfg(target_os = "linux")]
+fn http_get_stream_with_redirect<F>(
+    host: &str,
+    path: &str,
+    max_bytes: usize,
+    allow_redirects: bool,
+    on_chunk: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u64) -> Result<(), String>,
+{
+    crate::http::Get {
+        host,
+        path: &path.replace(' ', "%20"),
+        user_agent: USER_AGENT,
+        max_bytes,
+        allow_redirects,
+    }
+    .stream(on_chunk)
+}
+
+#[cfg(windows)]
 fn http_get_stream_once<F>(
     host: &str,
     path: &str,
@@ -1547,6 +1573,7 @@ fn split_https_url(url: &str) -> Result<(String, String), String> {
     Ok((host.to_string(), path.replace(' ', "%20")))
 }
 
+#[cfg(windows)]
 fn encode_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

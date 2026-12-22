@@ -8,19 +8,24 @@
 //! automatically in `Installed`.
 
 use std::collections::BTreeSet;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(windows)]
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle, WinHttpConnect,
     WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
     WinHttpReceiveResponse, WinHttpSendRequest,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Shell::ShellExecuteW;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
 const STEAM_HOST: &str = "steamcommunity.com";
@@ -110,14 +115,17 @@ pub struct WorkshopPageResult {
 }
 
 /// RAII wrapper around a WinHTTP `HINTERNET` (`*mut c_void`) handle.
+#[cfg(windows)]
 struct OwnedWinHttp(*mut c_void);
 
+#[cfg(windows)]
 impl OwnedWinHttp {
     fn new(ptr: *mut c_void) -> Option<Self> {
         if ptr.is_null() { None } else { Some(Self(ptr)) }
     }
 }
 
+#[cfg(windows)]
 impl Drop for OwnedWinHttp {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -160,7 +168,8 @@ pub fn build_workshop_request_path(query: &WorkshopQuery) -> String {
     }
     for tag in &query.required_tags {
         let t = tag.trim();
-        if !t.is_empty() && !(query.hide_anime && t.eq_ignore_ascii_case("anime")) {
+        let excluded = query.hide_anime && t.eq_ignore_ascii_case("anime");
+        if !t.is_empty() && !excluded {
             path.push_str("&requiredtags%5B%5D=");
             path.push_str(&percent_encode(t));
         }
@@ -177,7 +186,7 @@ pub fn fetch_workshop_page(
     installed_ids: &BTreeSet<String>,
 ) -> WorkshopPageResult {
     let req_path = build_workshop_request_path(query);
-    match winhttp_https_get(STEAM_HOST, &req_path) {
+    match https_get(STEAM_HOST, &req_path) {
         Ok(html) => match parse_workshop_html(&html, query, installed_ids) {
             Ok(res) => res,
             Err(err) => WorkshopPageResult {
@@ -207,6 +216,26 @@ pub fn open_external_uri(uri: &str) -> Result<(), String> {
     if !(trimmed.starts_with("steam://") || trimmed.starts_with("https://")) {
         return Err(format!("refusing unsupported URI scheme `{trimmed}`"));
     }
+    open_with_shell(trimmed)
+}
+
+/// Opens a URI or a folder with the program the user has set for it.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_with_shell(target: &str) -> Result<(), String> {
+    let mut child = std::process::Command::new("xdg-open")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|err| format!("cannot run xdg-open: {err}"))?;
+    // It can stay in the foreground as long as the program it starts.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_with_shell(trimmed: &str) -> Result<(), String> {
     let verb = encode_wide("open");
     let target = encode_wide(trimmed);
     // SAFETY: Valid NUL-terminated UTF-16 strings passed to `ShellExecuteW`.
@@ -431,7 +460,30 @@ impl WorkshopFolderWatcher {
     }
 }
 
-fn winhttp_https_get(host: &str, path: &str) -> Result<String, String> {
+#[cfg(target_os = "linux")]
+fn https_get(host: &str, path: &str) -> Result<String, String> {
+    let mut body = Vec::with_capacity(128 * 1024);
+    crate::http::Get {
+        host,
+        path,
+        user_agent: concat!(
+            "frame-rust/",
+            env!("CARGO_PKG_VERSION"),
+            " (X11; Linux x86_64)"
+        ),
+        max_bytes: 4 * 1024 * 1024,
+        allow_redirects: true,
+    }
+    .stream(|chunk, _| {
+        body.extend_from_slice(chunk);
+        Ok(())
+    })
+    .map_err(|err| format!("Failed to reach Steam Workshop: {err}"))?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+#[cfg(windows)]
+fn https_get(host: &str, path: &str) -> Result<String, String> {
     let ua = encode_wide(concat!(
         "frame-rust/",
         env!("CARGO_PKG_VERSION"),
@@ -767,6 +819,7 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
+#[cfg(windows)]
 fn encode_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

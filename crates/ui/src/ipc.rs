@@ -13,11 +13,11 @@ use frame_scene::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::accent::WindowsAccentPalette;
 use crate::catalog::CatalogItem;
 use crate::sources::{ExternalSourceQuery, ExternalWallpaperItem};
 use crate::supervisor::SupervisorStatus;
 use crate::updater::UpdateCheckResult;
-use crate::window::WindowsAccentPalette;
 use crate::workshop::WorkshopQuery;
 
 /// Incoming JSON message sent from `app.js` via `window.ipc.postMessage(...)`.
@@ -469,6 +469,8 @@ pub struct UiStateSnapshot {
     pub config_path: String,
     /// Compiled `frame-rust` semantic version (e.g. `"1.0.0"`).
     pub app_version: String,
+    /// `"windows"` or `"linux"`; the UI hides what the platform does not have.
+    pub platform: &'static str,
     /// Whether a local Steam Wallpaper Engine installation/workshop folder was detected.
     pub we_installed: bool,
     /// Whether this binary is running from a portable ZIP extraction rather than an MSI install.
@@ -894,16 +896,21 @@ fn format_preview_urls(key: &str, path: &Path) -> (String, String, bool) {
         .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"));
     match stamp {
         Some(v) => (
-            format!("https://frameui.localhost/preview/{key}?v={v}"),
-            format!("https://frameui.localhost/preview/{key}?mode=thumb&v={v}"),
+            preview_url(&format!("{key}?v={v}")),
+            preview_url(&format!("{key}?mode=thumb&v={v}")),
             is_animated,
         ),
         None => (
-            format!("https://frameui.localhost/preview/{key}"),
-            format!("https://frameui.localhost/preview/{key}?mode=thumb"),
+            preview_url(key),
+            preview_url(&format!("{key}?mode=thumb")),
             is_animated,
         ),
     }
+}
+
+fn preview_url(resource: &str) -> String {
+    crate::protocol::localize_ui_urls(&format!("https://frameui.localhost/preview/{resource}"))
+        .into_owned()
 }
 
 /// Deterministic 64-bit FNV-1a key derived from the normalized wallpaper path so adding or

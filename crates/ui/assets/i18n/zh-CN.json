@@ -630,5 +630,22 @@
   "yt.upToRes": "最高 {height}p",
   "yt.urlLabel": "YouTube 视频 URL",
   "yt.urlPlaceholder": "https://www.youtube.com/watch?v=... 或 https://youtu.be/...",
-  "yt.working": "正在处理…"
+  "yt.working": "正在处理…",
+  "inspector.openFolderTitle.linux": "在文件管理器中打开",
+  "music.subtitle.linux": "低功耗原生壁纸，可响应 Spotify 或任何支持 MPRIS 的播放器，并使用本地专辑封面。不发出网络请求，也不启动浏览器引擎。",
+  "music.vizToggleHint.linux": "关闭后会完全停止音频捕获和 FFT 分析，以将 CPU 占用降到最低。",
+  "music.showArtHint.linux": "显示播放器提供的封面（不进行外部封面查询）。",
+  "music.disclaimer.linux": "通过会话 D-Bus 上的 MPRIS 以及可选的 PulseAudio 或 PipeWire 捕获，100% 在本地运行。不使用账号登录、API 密钥或外部封面/歌词查询。",
+  "ob.startWindows.linux": "登录时启动",
+  "settings.startWindows.linux": "登录时启动",
+  "settings.appRulePlaceholder.linux": "例如 firefox、obs、vlc",
+  "toast.autostartEnabled.linux": "已启用登录时启动",
+  "toast.autostartDisabled.linux": "已停用登录时启动",
+  "yt.libmpvMissing.linux": "未找到 libmpv.so.2（可下载；直接串流需要 libmpv）。",
+  "yt.libmpvNote.linux": "直接串流需要 <code>libmpv.so.2</code>（未找到；在 Debian、Ubuntu 和 Mint 上位于 <code>libmpv2</code> 软件包）。你仍可对较短的视频使用<strong>下载并保存</strong>。",
+  "yt.toolMissingDetail.linux": "请通过 pipx、软件包管理器或 GitHub Releases 安装 yt-dlp，确保它位于 PATH 中或设置 FRAME_YTDLP_PATH，然后点击重新检查工具。frame-rust 不附带 yt-dlp。",
+  "yt.downloadFromGithubTitle.linux": "打开 yt-dlp 官方 GitHub Releases 页面",
+  "settings.quickFirefoxLinux": "firefox · 保持运行",
+  "settings.quickObsLinux": "obs · 暂停",
+  "settings.quickVlcLinux": "vlc · 静音"
 }

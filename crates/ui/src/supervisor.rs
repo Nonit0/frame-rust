@@ -1,4 +1,5 @@
-//! Live background wallpaper worker supervisor backed by a Win32 RAII Job Object.
+//! Live background wallpaper worker supervisor backed by a Win32 RAII Job Object
+//! (or parent-death signals on Linux).
 //!
 //! Supports both single all-displays playback (`"default"`) and **independent per-monitor**
 //! workers (`\\.\DISPLAY1`, `\\.\DISPLAY2`, ...) so multi-monitor users can run different
@@ -7,9 +8,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
-use std::mem::size_of;
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -20,18 +18,11 @@ use frame_scene::{AppSettings, StreamTelemetry};
 use serde::Serialize;
 
 use crate::i18n::{tr_fmt, tr_or};
-use crate::static_wallpaper::StaticWallpaperSyncer;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+use crate::process::{
+    BackgroundCommand, ReadyEvent, WORKER_EXE_NAME, WorkerJob, process_memory_bytes,
 };
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::PCWSTR;
+use crate::static_wallpaper::StaticWallpaperSyncer;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RETIRING_WORKER_MAX_WAIT: Duration = Duration::from_secs(12);
 
 /// Serializable playback status pushed to the desktop UI.
@@ -74,96 +65,17 @@ struct WorkerSlot {
     telemetry: SharedTelemetry,
 }
 
-/// RAII Win32 manual-reset named event used to detect when a newly spawned wallpaper worker
-/// has painted its first frame so the previous worker can be retired with zero blank gap.
-struct OwnedNamedEvent(HANDLE);
-
-impl OwnedNamedEvent {
-    fn create(name: &str) -> Option<Self> {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` is a NUL-terminated UTF-16 string valid for the `CreateEventW` call.
-        let handle =
-            unsafe { CreateEventW(None, true, false, PCWSTR::from_raw(wide.as_ptr())) }.ok()?;
-        Some(Self(handle))
-    }
-
-    fn is_signaled(&self) -> bool {
-        // SAFETY: `self.0` is a live kernel event handle owned until `Drop`.
-        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
-    }
-}
-
-impl Drop for OwnedNamedEvent {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: Releases the event handle owned by this RAII guard.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
 struct RetiringWorker {
     child: Child,
     monitor_key: String,
-    ready_event: Option<OwnedNamedEvent>,
+    ready_event: Option<ReadyEvent>,
     started_at: Instant,
-}
-
-/// RAII Win32 Job Object ensuring all spawned child processes terminate on drop.
-pub(crate) struct OwnedJobObject(HANDLE);
-
-impl OwnedJobObject {
-    pub(crate) fn new_kill_on_close() -> Result<Self, String> {
-        // SAFETY: `CreateJobObjectW(None, None)` creates an anonymous Job Object handle.
-        let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
-            .map_err(|e| format!("CreateJobObjectW failed: {e}"))?;
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: `info` matches `JobObjectExtendedLimitInformation` and `handle` is valid.
-        let res = unsafe {
-            SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                std::ptr::from_ref(&info).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if let Err(e) = res {
-            // SAFETY: Roll back handle on setup error.
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            return Err(format!("SetInformationJobObject failed: {e}"));
-        }
-        Ok(Self(handle))
-    }
-
-    pub(crate) fn assign(&self, child: &Child) {
-        let proc_handle = HANDLE(child.as_raw_handle());
-        // SAFETY: Both handles are valid live Win32 kernel handles.
-        unsafe {
-            let _ = AssignProcessToJobObject(self.0, proc_handle);
-        }
-    }
-}
-
-impl Drop for OwnedJobObject {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: Closing the Job Object triggers `KILL_ON_JOB_CLOSE` for all live workers.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
 }
 
 /// Manages one or more isolated background wallpaper worker processes (all-displays or per-monitor).
 pub struct WallpaperSupervisor {
     worker_exe: PathBuf,
-    job: Option<OwnedJobObject>,
+    job: Option<WorkerJob>,
     workers: BTreeMap<String, WorkerSlot>,
     retiring: Vec<RetiringWorker>,
     completed_network_bytes: u64,
@@ -178,7 +90,12 @@ impl WallpaperSupervisor {
     #[must_use]
     pub fn new() -> Self {
         let worker_exe = resolve_worker_executable();
-        let job = OwnedJobObject::new_kill_on_close().ok();
+        // On Linux each worker dies with this process by itself (see `BackgroundCommand`).
+        let job = if cfg!(windows) {
+            WorkerJob::new_kill_on_close().ok()
+        } else {
+            None
+        };
         Self {
             worker_exe,
             job,
@@ -258,9 +175,8 @@ impl WallpaperSupervisor {
         } else {
             let seq = self.next_event_seq;
             self.next_event_seq = self.next_event_seq.wrapping_add(1);
-            let name = format!("Local\\frame-rust-ready-{}-{seq}", std::process::id());
-            let ev = OwnedNamedEvent::create(&name);
-            (ev.as_ref().map(|_| name), ev)
+            let ev = ReadyEvent::create(&format!("ready-{}-{seq}", std::process::id()));
+            (ev.as_ref().map(|e| e.name().to_owned()), ev)
         };
 
         let (child, telemetry) =
@@ -576,11 +492,7 @@ impl WallpaperSupervisor {
         let ready_keys: BTreeSet<String> = self
             .retiring
             .iter()
-            .filter(|r| {
-                r.ready_event
-                    .as_ref()
-                    .is_some_and(OwnedNamedEvent::is_signaled)
-            })
+            .filter(|r| r.ready_event.as_ref().is_some_and(ReadyEvent::is_signaled))
             .map(|r| r.monitor_key.clone())
             .collect();
         let mut idx = 0;
@@ -614,22 +526,8 @@ impl WallpaperSupervisor {
             let Some(child) = slot.child.as_ref() else {
                 continue;
             };
-            let handle = HANDLE(child.as_raw_handle());
-            let mut pmc = PROCESS_MEMORY_COUNTERS {
-                cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: `handle` is a live child process handle and `pmc.cb` matches the struct size.
-            if unsafe {
-                GetProcessMemoryInfo(
-                    handle,
-                    &mut pmc,
-                    size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                )
-            }
-            .is_ok()
-            {
-                total_bytes = total_bytes.saturating_add(pmc.WorkingSetSize);
+            if let Some(bytes) = process_memory_bytes(child) {
+                total_bytes = total_bytes.saturating_add(bytes);
                 any = true;
             }
         }
@@ -800,7 +698,7 @@ impl WallpaperSupervisor {
                 Stdio::null()
             })
             .stderr(stderr_stdio)
-            .creation_flags(CREATE_NO_WINDOW);
+            .in_background();
 
         let mut child = cmd.spawn().map_err(|e| {
             let msg = format!("Failed to launch wallpaper worker: {e}");
@@ -924,17 +822,17 @@ pub fn resolve_worker_executable() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let nested = dir.join("bin").join("frame-tools.exe");
+        let nested = dir.join("bin").join(WORKER_EXE_NAME);
         if nested.is_file() {
             return nested;
         }
-        let sibling = dir.join("frame-tools.exe");
+        let sibling = dir.join(WORKER_EXE_NAME);
         if sibling.is_file() {
             return sibling;
         }
         // Handle `target/<profile>/deps/` and `target/<profile>/build/<crate>/<hash>/out/` test binaries.
         for ancestor in dir.ancestors().skip(1).take(5) {
-            let candidate = ancestor.join("frame-tools.exe");
+            let candidate = ancestor.join(WORKER_EXE_NAME);
             if candidate.is_file() {
                 return candidate;
             }
@@ -942,16 +840,16 @@ pub fn resolve_worker_executable() -> PathBuf {
     }
     #[cfg(debug_assertions)]
     {
-        let debug = PathBuf::from("target/debug/frame-tools.exe");
+        let debug = Path::new("target/debug").join(WORKER_EXE_NAME);
         if debug.is_file() {
             return debug;
         }
     }
-    let release = PathBuf::from("target/release/frame-tools.exe");
+    let release = Path::new("target/release").join(WORKER_EXE_NAME);
     if release.is_file() {
         return release;
     }
-    PathBuf::from("target/debug/frame-tools.exe")
+    Path::new("target/debug").join(WORKER_EXE_NAME)
 }
 
 #[cfg(test)]
@@ -970,10 +868,18 @@ mod tests {
     }
 
     fn idle_child() -> Child {
-        Command::new("ping")
-            .args(["-n", "60", "127.0.0.1"])
+        let mut command = if cfg!(windows) {
+            let mut ping = Command::new("ping");
+            ping.args(["-n", "60", "127.0.0.1"]);
+            ping
+        } else {
+            let mut sleep = Command::new("sleep");
+            sleep.arg("60");
+            sleep
+        };
+        command
             .stdout(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .in_background()
             .spawn()
             .expect("spawn idle child")
     }
@@ -992,15 +898,11 @@ mod tests {
                     telemetry: Arc::new(Mutex::new(None)),
                 },
             );
-            let name = format!(
-                "Local\\frame-rust-test-{}-{key}-{:p}",
-                std::process::id(),
-                &sup
-            );
+            let name = format!("test-{}-{key}-{:p}", std::process::id(), &sup);
             sup.retiring.push(RetiringWorker {
                 child: idle_child(),
                 monitor_key: key.to_string(),
-                ready_event: OwnedNamedEvent::create(&name),
+                ready_event: ReadyEvent::create(&name),
                 started_at: Instant::now(),
             });
         }
@@ -1019,9 +921,8 @@ mod tests {
         let mut sup = supervisor_mid_handoff(&["D1", "D2"]);
         sup.poll_retiring();
         assert_eq!(retiring_keys(&sup), ["D1", "D2"]);
-        let event = sup.retiring[0].ready_event.as_ref().expect("event").0;
-        // SAFETY: `event` is a live event handle owned by `sup.retiring[0]`.
-        unsafe { windows::Win32::System::Threading::SetEvent(event) }.expect("signal");
+        let event = sup.retiring[0].ready_event.as_ref().expect("event");
+        frame_desktop_host::signal_named_event(event.name());
         sup.poll_retiring();
         assert_eq!(retiring_keys(&sup), ["D2"]);
     }

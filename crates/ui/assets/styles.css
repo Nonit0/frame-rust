@@ -37,6 +37,8 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
+[data-platform="linux"] .windows-only,
+[data-platform="windows"] .linux-only { display: none !important; }
 button svg { flex-shrink: 0; }
 .link-btn, .win-chip, .rule-badge, .upd-ver-pill, .upd-size-pill, .ctx-item {
   white-space: nowrap;
@@ -458,6 +460,15 @@ html, body {
 
 .win-select:hover { background: var(--control-hover); }
 .win-select option { background: #262a32; color: #ffffff; }
+/* WebKitGTK paints native selects with the light GTK theme, so draw the arrow here. */
+[data-platform="linux"] .win-select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 28px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none' stroke='%23f5f7fa' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 1l4 4 4-4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+}
 
 .win-pivot, .density-group {
   display: inline-flex;

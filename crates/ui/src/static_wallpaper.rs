@@ -17,7 +17,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +27,8 @@ use std::time::{Duration, Instant};
 use frame_desktop_host::enumerate_monitors;
 use frame_scene::{AppSettings, WallpaperProject, WallpaperType};
 use serde::{Deserialize, Serialize};
+
+use crate::process::BackgroundCommand;
 use windows::Foundation::{AsyncStatus, IAsyncAction, IAsyncOperation};
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::DataReader;
@@ -46,7 +47,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SCENE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(25);
 const VIDEO_CAPTURE_TIMEOUT: Duration = Duration::from_secs(12);
 const LIVE2D_CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -115,9 +115,7 @@ impl StaticWallpaperBackup {
 /// Returns the cache directory for generated static still frames and backup copies.
 #[must_use]
 pub fn static_sync_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = frame_scene::local_data_dir();
     base.join("frame-rust").join("static-sync")
 }
 
@@ -620,7 +618,7 @@ fn run_child_with_timeout(mut cmd: Command, timeout: Duration) -> Result<(), Str
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        .in_background()
         .spawn()
         .map_err(|e| format!("failed to spawn capture helper: {e}"))?;
     let deadline = Instant::now() + timeout;
@@ -717,7 +715,7 @@ fn capture_still_for_wallpaper(
                         let _ = fs::remove_file(&out_jpg);
                     }
                     // Fallback: built-in Windows Media Foundation frame extractor.
-                    if let Some(rgb) = crate::protocol::extract_video_frame_mf(&mfile) {
+                    if let Some(rgb) = crate::video_frame::extract_video_frame_mf(&mfile) {
                         let out_png = sync_dir.join(format!("{prefix}{generation}.png"));
                         if rgb.save(&out_png).is_ok() {
                             cleanup_old_stills(sync_dir, &prefix, &out_png);

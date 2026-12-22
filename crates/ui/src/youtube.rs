@@ -5,13 +5,12 @@
 //! - Every invocation uses a direct `Command` argv array (no shell), `CREATE_NO_WINDOW`,
 //!   `--` separator, `--ignore-config`, `--no-plugin-dirs`, `--no-exec`, `--no-playlist`,
 //!   `--use-extractors youtube`, `--no-cookies`, and cleared Python environment variables.
-//! - Every spawned process is assigned to an `OwnedJobObject` (`KILL_ON_JOB_CLOSE`) so
+//! - Every spawned process is assigned to an `WorkerJob` (`KILL_ON_JOB_CLOSE`) so
 //!   PyInstaller's child Python process never outlives cancellation, timeout, or app exit.
 //! - Raw user URLs are discarded after extracting the 11-character video ID.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,10 +26,9 @@ use image::codecs::jpeg::JpegEncoder;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::process::{BackgroundCommand, WorkerJob};
 use crate::sources::{download_youtube_thumbnail_bytes, external_downloads_dir};
-use crate::supervisor::OwnedJobObject;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(8);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -133,7 +131,11 @@ pub struct YouTubeDownloadOutcome {
 /// Friendly error message shown whenever `yt-dlp` is not installed externally.
 #[must_use]
 pub fn missing_ytdlp_message() -> &'static str {
-    "yt-dlp is not installed. Install it externally (for example: `winget install yt-dlp.yt-dlp`), or set FRAME_YTDLP_PATH, then click Recheck."
+    if cfg!(target_os = "linux") {
+        "yt-dlp is not installed. Install it with your package manager or pipx, or set FRAME_YTDLP_PATH, then click Recheck."
+    } else {
+        "yt-dlp is not installed. Install it externally (for example: `winget install yt-dlp.yt-dlp`), or set FRAME_YTDLP_PATH, then click Recheck."
+    }
 }
 
 /// Probes whether external `yt-dlp`, optional `ffmpeg`, and `libmpv-2.dll` are available.
@@ -181,7 +183,7 @@ fn probe_libmpv_available() -> bool {
         return false;
     }
     let mut cmd = Command::new(worker);
-    cmd.creation_flags(CREATE_NO_WINDOW)
+    cmd.in_background()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -531,7 +533,7 @@ where
 
 fn base_ytdlp_command(ytdlp_path: &Path, work_dir: Option<&Path>) -> Command {
     let mut cmd = Command::new(ytdlp_path);
-    cmd.creation_flags(CREATE_NO_WINDOW)
+    cmd.in_background()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -591,7 +593,7 @@ fn run_command_captured(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
-    let job = match OwnedJobObject::new_kill_on_close() {
+    let job = match WorkerJob::new_kill_on_close() {
         Ok(j) => {
             j.assign(&child);
             Some(j)
@@ -660,7 +662,7 @@ where
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
-    let job = match OwnedJobObject::new_kill_on_close() {
+    let job = match WorkerJob::new_kill_on_close() {
         Ok(j) => {
             j.assign(&child);
             Some(j)

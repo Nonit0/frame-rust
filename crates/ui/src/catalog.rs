@@ -38,9 +38,7 @@ pub struct CatalogItem {
 /// (`%LOCALAPPDATA%\frame-rust\catalog`).
 #[must_use]
 pub fn catalog_install_root() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = frame_scene::local_data_dir();
     base.join("frame-rust").join("catalog")
 }
 

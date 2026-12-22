@@ -777,7 +777,8 @@
               <span id="yt-tool-detail" data-i18n="yt.checkingToolsDetail">Looking for yt-dlp on PATH or FRAME_YTDLP_PATH.</span>
             </div>
             <div class="yt-status-actions" id="yt-missing-actions" hidden>
-              <code class="yt-cmd-chip">winget install yt-dlp.yt-dlp</code>
+              <code class="yt-cmd-chip windows-only">winget install yt-dlp.yt-dlp</code>
+              <code class="yt-cmd-chip linux-only">pipx install yt-dlp</code>
               <button class="win-btn btn-sm" id="yt-btn-copy-cmd" data-i18n="yt.copyCommand">Copy Command</button>
               <button class="win-btn btn-sm" id="yt-btn-open-ytdlp-releases" title="Open official yt-dlp GitHub Releases page (for PCs without WinGet)" data-i18n="yt.downloadFromGithub" data-i18n-title="yt.downloadFromGithubTitle">Download from GitHub</button>
             </div>
@@ -1224,10 +1225,13 @@
               </div>
               <div class="quick-chips" id="app-rule-chips">
                 <span class="quick-chips-label" data-i18n="settings.quickAdd">Quick add:</span>
-                <button type="button" class="quick-chip" data-quick-exe="chrome.exe" data-quick-action="keep_running" data-i18n="settings.quickChrome">chrome.exe · Keep Running</button>
-                <button type="button" class="quick-chip" data-quick-exe="obs64.exe" data-quick-action="pause" data-i18n="settings.quickObs">obs64.exe · Pause</button>
-                <button type="button" class="quick-chip" data-quick-exe="vlc.exe" data-quick-action="mute" data-i18n="settings.quickVlc">vlc.exe · Mute</button>
-                <button type="button" class="quick-chip" data-quick-exe="Discord.exe" data-quick-action="keep_running" data-i18n="settings.quickDiscord">Discord.exe · Keep Running</button>
+                <button type="button" class="quick-chip windows-only" data-quick-exe="chrome.exe" data-quick-action="keep_running" data-i18n="settings.quickChrome">chrome.exe · Keep Running</button>
+                <button type="button" class="quick-chip windows-only" data-quick-exe="obs64.exe" data-quick-action="pause" data-i18n="settings.quickObs">obs64.exe · Pause</button>
+                <button type="button" class="quick-chip windows-only" data-quick-exe="vlc.exe" data-quick-action="mute" data-i18n="settings.quickVlc">vlc.exe · Mute</button>
+                <button type="button" class="quick-chip windows-only" data-quick-exe="Discord.exe" data-quick-action="keep_running" data-i18n="settings.quickDiscord">Discord.exe · Keep Running</button>
+                <button type="button" class="quick-chip linux-only" data-quick-exe="firefox" data-quick-action="keep_running" data-i18n="settings.quickFirefoxLinux">firefox · Keep Running</button>
+                <button type="button" class="quick-chip linux-only" data-quick-exe="obs" data-quick-action="pause" data-i18n="settings.quickObsLinux">obs · Pause</button>
+                <button type="button" class="quick-chip linux-only" data-quick-exe="vlc" data-quick-action="mute" data-i18n="settings.quickVlcLinux">vlc · Mute</button>
               </div>
               <ul class="dir-list" id="app-rules-list"></ul>
             </div>
@@ -1383,7 +1387,7 @@
               <label class="win-toggle"><input type="checkbox" id="set-start-windows" /><span class="win-toggle-track"></span></label>
             </div>
 
-            <div class="win-setting-card">
+            <div class="win-setting-card windows-only">
               <div class="setting-lead">
                 <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
                   <rect x="2.2" y="3" width="13.6" height="9.4" rx="1.5"/>
@@ -1397,7 +1401,7 @@
               <label class="win-toggle"><input type="checkbox" id="set-sync-win-wallpaper" /><span class="win-toggle-track"></span></label>
             </div>
 
-            <div class="win-setting-card">
+            <div class="win-setting-card windows-only">
               <div class="setting-lead">
                 <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
                   <rect x="3.5" y="8" width="11" height="7.5" rx="1.6"/>
@@ -1453,7 +1457,7 @@
 
           <div class="settings-group-label" data-i18n="settings.group.updates">Updates &amp; Diagnostics</div>
           <div class="settings-stack">
-            <div class="win-setting-card">
+            <div class="win-setting-card windows-only">
               <div class="setting-lead">
                 <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
                   <path d="M9 3V11M6 8L9 11L12 8M3.5 14.5H14.5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -1689,13 +1693,13 @@
               </div>
               <label class="win-toggle"><input type="checkbox" id="ob-start-windows" /><span class="win-toggle-track"></span></label>
             </div>
-            <div class="win-setting-card">
+            <div class="win-setting-card windows-only">
               <div>
                 <div class="setting-title" data-i18n="ob.syncWindowsWallpaper">Match Windows desktop wallpaper</div>
               </div>
               <label class="win-toggle"><input type="checkbox" id="ob-sync-win-wallpaper" checked /><span class="win-toggle-track"></span></label>
             </div>
-            <div class="win-setting-card">
+            <div class="win-setting-card windows-only">
               <div>
                 <div class="setting-title" data-i18n="ob.syncWindowsLockscreen">Match Windows lock screen</div>
               </div>

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,14 +21,16 @@ use frame_scene::{
     ensure_music_wallpaper_dir, is_single_wallpaper_project_dir, normalize_wallpaper_key,
     scan_wallpaper_library,
 };
+#[cfg(windows)]
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
+#[cfg(windows)]
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{
-    DragDropEvent, MemoryUsageLevel, Rect, Theme, WebContext, WebView, WebViewBuilder,
-    WebViewBuilderExtWindows, WebViewExtWindows,
-};
+use wry::{DragDropEvent, Rect, WebContext, WebView, WebViewBuilder};
+#[cfg(windows)]
+use wry::{MemoryUsageLevel, Theme, WebViewBuilderExtWindows, WebViewExtWindows};
 
+use crate::accent::WindowsAccentPalette;
 use crate::catalog::{install_catalog_wallpaper, list_free_catalog};
 use crate::hotkeys::{GlobalHotkeys, HotkeyAction};
 use crate::i18n::{tr_fmt, tr_or};
@@ -49,9 +52,8 @@ use crate::updater::{
     download_msi_with_progress, is_portable_install, launch_detached_msi_upgrade,
 };
 use crate::window::{
-    UiWindow, WindowSyncEvent, WindowsAccentPalette, pick_folder_dialog,
-    pick_wallpaper_file_dialog, pump_thread_messages, read_windows_accent_palette,
-    wait_for_ui_messages_or_event,
+    UiWindow, WindowSyncEvent, pick_folder_dialog, pick_wallpaper_file_dialog,
+    pump_thread_messages, read_windows_accent_palette, wait_for_ui_messages_or_event,
 };
 use crate::workshop::{
     WorkshopFolderWatcher, WorkshopPageResult, detect_workshop_dir, fetch_workshop_page,
@@ -62,6 +64,16 @@ use crate::youtube::{
     YouTubeToolStatus, check_ytdlp_status, download_youtube_wallpaper_with_progress,
     probe_youtube_url, save_youtube_stream_wallpaper,
 };
+
+/// Shows a folder in the file manager.
+fn open_folder(dir: &std::path::Path) {
+    #[cfg(windows)]
+    let _ = Command::new("explorer.exe").arg(dir).spawn();
+    #[cfg(target_os = "linux")]
+    if let Err(err) = crate::workshop::open_with_shell(&dir.to_string_lossy()) {
+        tracing::warn!("cannot open `{}`: {err}", dir.display());
+    }
+}
 
 /// Startup configuration for [`UiApp`].
 #[derive(Debug, Clone)]
@@ -90,6 +102,7 @@ impl Default for UiAppConfig {
     }
 }
 
+#[cfg(windows)]
 /// RAII OLE STA apartment guard required by WebView2 and native Win32 OLE Drag & Drop
 /// (`RegisterDragDrop` inside `wry`'s `with_drag_drop_handler` requires `OleInitialize`,
 /// not plain `CoInitializeEx`, or drag-and-drop silently fails with `E_OUTOFMEMORY`).
@@ -97,6 +110,7 @@ struct ComApartmentGuard {
     uninit: bool,
 }
 
+#[cfg(windows)]
 impl ComApartmentGuard {
     fn init_sta() -> Self {
         // SAFETY: Initializing single-threaded OLE/COM apartment on the UI thread.
@@ -105,6 +119,7 @@ impl ComApartmentGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ComApartmentGuard {
     fn drop(&mut self) {
         if self.uninit {
@@ -134,9 +149,7 @@ struct UiSession {
 }
 
 fn ui_webview_data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = frame_scene::local_data_dir();
     base.join("frame-rust").join("webview-ui")
 }
 
@@ -149,6 +162,7 @@ impl Drop for UiSession {
 
 /// Compact, memory-hardened WebView2 browser arguments kept strictly under 520 characters to stay
 /// well below WebView2 Runtime 159+'s ~600-character `AdditionalBrowserArguments` limit (`0x80070490`).
+#[cfg(windows)]
 const UI_BROWSER_ARGS: &str = "\
 --disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,msEdgeSidebarV2,msEdgeMiniMenu \
 --disable-component-update \
@@ -178,23 +192,33 @@ impl UiSession {
         let _ = std::fs::create_dir_all(&data_dir);
         let mut web_context = WebContext::new(Some(data_dir));
 
-        let ui_browser_args = UI_BROWSER_ARGS;
-
         let drag_active = Arc::new(AtomicBool::new(false));
         let drag_dirty = Arc::new(AtomicBool::new(false));
         let drag_active_cb = Arc::clone(&drag_active);
         let drag_dirty_cb = Arc::clone(&drag_dirty);
         let ipc_for_drop = Arc::clone(&ipc_inbox);
 
-        let webview = WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_bounds(bounds)
-            .with_background_color((28, 31, 36, 255))
-            .with_devtools(devtools)
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context);
+        #[cfg(windows)]
+        let builder = builder
             .with_default_context_menus(devtools)
             .with_browser_accelerator_keys(devtools)
             .with_theme(Theme::Dark)
             .with_https_scheme(true)
-            .with_additional_browser_args(ui_browser_args)
+            .with_additional_browser_args(UI_BROWSER_ARGS);
+        // WebKitGTK has no switch for the context menu, which offers to reload the page.
+        #[cfg(target_os = "linux")]
+        let builder = if devtools {
+            builder
+        } else {
+            builder.with_initialization_script(
+                "addEventListener('contextmenu', (event) => event.preventDefault());",
+            )
+        };
+        let builder = builder
+            .with_bounds(bounds)
+            .with_background_color((28, 31, 36, 255))
+            .with_devtools(devtools)
             .with_custom_protocol(UI_PROTOCOL_SCHEME.to_string(), move |_id, req| {
                 let language_guard = language.read().ok();
                 let language_code = language_guard.as_ref().map_or("en", |guard| guard.as_str());
@@ -239,9 +263,10 @@ impl UiSession {
                     }
                 },
             )
-            .with_url(UI_ENTRY_URL)
-            .build_as_child(&window)
-            .map_err(|e| format!("failed to initialize WebView2 UI: {e}"))?;
+            .with_url(UI_ENTRY_URL);
+        let webview = window
+            .build_webview(builder)
+            .map_err(|e| format!("failed to initialize the UI web view: {e}"))?;
 
         let webview = Rc::new(webview);
         let wv_resize = Rc::clone(&webview);
@@ -269,14 +294,18 @@ impl UiSession {
     fn reconcile_window_state(&mut self) {
         if !self.did_initial_trim && self.opened_at.elapsed() >= Duration::from_secs(3) {
             self.did_initial_trim = true;
+            #[cfg(windows)]
             frame_desktop_host::trim_webview_children_working_sets();
         }
         match self.window.current_sync_state() {
             WindowSyncEvent::Minimized => {
                 if self.webview_visible {
                     let _ = self.webview.set_visible(false);
-                    let _ = self.webview.set_memory_usage_level(MemoryUsageLevel::Low);
-                    frame_desktop_host::trim_webview_children_working_sets();
+                    #[cfg(windows)]
+                    {
+                        let _ = self.webview.set_memory_usage_level(MemoryUsageLevel::Low);
+                        frame_desktop_host::trim_webview_children_working_sets();
+                    }
                     self.webview_visible = false;
                 }
             }
@@ -284,6 +313,7 @@ impl UiSession {
                 let became_visible = !self.webview_visible;
                 let size_changed = self.last_bounds != (width, height);
                 if became_visible {
+                    #[cfg(windows)]
                     let _ = self
                         .webview
                         .set_memory_usage_level(MemoryUsageLevel::Normal);
@@ -483,10 +513,12 @@ pub struct UiApp {
     pending_auto_resume: Option<(u8, Instant)>,
     auto_resume_retries_used: u8,
     running: bool,
+    #[cfg(windows)]
     // Dropped last so STA COM remains initialized until WebView2 and Win32 windows are torn down.
     _com: ComApartmentGuard,
 }
 
+#[cfg(windows)]
 fn language_from_windows_lang_id(lang_id: u16) -> &'static str {
     match lang_id & 0x03ff {
         0x0004 => "zh-CN",
@@ -495,6 +527,27 @@ fn language_from_windows_lang_id(lang_id: u16) -> &'static str {
     }
 }
 
+/// UI language for the locale of the session.
+#[cfg(target_os = "linux")]
+fn detect_system_language() -> &'static str {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.is_empty())
+        .unwrap_or_default();
+    language_from_locale(&locale)
+}
+
+#[cfg(target_os = "linux")]
+fn language_from_locale(locale: &str) -> &'static str {
+    match locale.split(['_', '.', '@']).next() {
+        Some("zh") => "zh-CN",
+        Some("tr") => "tr",
+        _ => "en",
+    }
+}
+
+#[cfg(windows)]
 fn detect_system_language() -> &'static str {
     // SAFETY: `GetUserDefaultUILanguage` reads the current user's configured UI language.
     let lang_id = unsafe { GetUserDefaultUILanguage() };
@@ -533,6 +586,7 @@ impl UiApp {
     /// and optionally opens the UI window and resumes the saved wallpaper.
     pub fn start(config: UiAppConfig) -> Result<Self, String> {
         let _ = enable_per_monitor_dpi_awareness();
+        #[cfg(windows)]
         let com = ComApartmentGuard::init_sta();
         let config_path = config
             .config_path
@@ -549,12 +603,18 @@ impl UiApp {
         let previews = PreviewRegistry::default();
         let language = Arc::new(RwLock::new(settings.language.clone()));
         let supervisor = WallpaperSupervisor::new();
-        let tray = SystemTrayIcon::new_with_ui_and_icon_and_labels(
+        #[allow(unused_mut, reason = "only Linux changes it")]
+        let mut tray = SystemTrayIcon::new_with_ui_and_icon_and_labels(
             "frame-rust",
             Some(TRAY_LOGO_PNG),
             tray_labels_for_language(&settings.language),
         )
+        .inspect_err(|err| tracing::warn!("no tray icon: {err}"))
         .ok();
+        #[cfg(target_os = "linux")]
+        if let Some(tray) = &mut tray {
+            tray.set_waker(crate::window::wake_ui);
+        }
         let ipc_inbox = Arc::new(Mutex::new(Vec::new()));
         let (workshop_tx, workshop_rx) = mpsc::channel();
         let (external_tx, external_rx) = mpsc::channel();
@@ -575,7 +635,8 @@ impl UiApp {
         let watcher = WorkshopFolderWatcher::new(ws_dir);
         let accent = read_windows_accent_palette();
 
-        let auto_check_updates = settings.check_for_updates && config.max_seconds.is_none();
+        let auto_check_updates =
+            cfg!(windows) && settings.check_for_updates && config.max_seconds.is_none();
 
         let hotkeys = if settings.global_hotkeys_enabled {
             GlobalHotkeys::register_default().ok()
@@ -635,6 +696,7 @@ impl UiApp {
             pending_auto_resume: None,
             auto_resume_retries_used: 0,
             running: true,
+            #[cfg(windows)]
             _com: com,
         };
 
@@ -1290,12 +1352,14 @@ impl UiApp {
             session.window.focus();
             return Ok(());
         }
+        // On Linux the theme can only be read once the first window has started GTK.
         let session = UiSession::open(
             self.previews.clone(),
             Arc::clone(&self.language),
             Arc::clone(&self.ipc_inbox),
             self.config.devtools,
         )?;
+        self.accent = read_windows_accent_palette();
         self.session = Some(session);
         Ok(())
     }
@@ -1313,7 +1377,11 @@ impl UiApp {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        let (items, preview_map) = build_library_items(&scan, &self.settings);
+        let (mut items, preview_map) = build_library_items(&scan, &self.settings);
+        // Application wallpapers are Windows executables.
+        if cfg!(not(windows)) {
+            items.retain(|item| item.wallpaper_type != "Application");
+        }
         self.previews.replace_all(preview_map);
         self.library = items;
     }
@@ -1378,6 +1446,7 @@ impl UiApp {
             accent: self.accent.clone(),
             config_path: self.config_path.to_string_lossy().into_owned(),
             app_version: CURRENT_VERSION.to_string(),
+            platform: std::env::consts::OS,
             we_installed: self.we_installed,
             is_portable_install: is_portable_install(),
             catalog: list_free_catalog(&installed_ids),
@@ -2075,8 +2144,8 @@ impl UiApp {
                                     | "bmp"
                                     | "html"
                                     | "htm"
-                                    | "exe"
                             )
+                            || (cfg!(windows) && ext == "exe")
                         {
                             chosen
                         } else {
@@ -2712,7 +2781,7 @@ impl UiApp {
                 }));
             }
             UiRequest::BrowseFolder { target } => {
-                let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
+                let owner = self.session.as_ref().map(|s| s.window.dialog_owner());
                 let language = self.settings.language.clone();
                 let title = if target == "weAssets" {
                     tr_or(
@@ -2747,7 +2816,7 @@ impl UiApp {
                 }
             }
             UiRequest::ImportWallpaperFile => {
-                let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
+                let owner = self.session.as_ref().map(|s| s.window.dialog_owner());
                 let language = self.settings.language.clone();
                 if let Some(chosen) = pick_wallpaper_file_dialog(owner, &language) {
                     if crate::archive::is_supported_archive(&chosen) {
@@ -2815,7 +2884,7 @@ impl UiApp {
                 }
             }
             UiRequest::ImportWallpaperFolder => {
-                let owner = self.session.as_ref().map(|s| s.window.raw_hwnd());
+                let owner = self.session.as_ref().map(|s| s.window.dialog_owner());
                 let language = self.settings.language.clone();
                 let title = tr_or(&language, "dialog.importFolder", "Import Wallpaper Folder");
                 if let Some(chosen) = pick_folder_dialog(owner, title) {
@@ -3061,11 +3130,11 @@ impl UiApp {
             UiRequest::OpenLogsFolder => {
                 let dir = crate::logs_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                let _ = Command::new("explorer.exe").arg(&dir).spawn();
+                open_folder(&dir);
             }
             UiRequest::OpenFolder { path } => {
                 if let Some(dir) = resolve_existing_dir(&path) {
-                    let _ = Command::new("explorer.exe").arg(dir).spawn();
+                    open_folder(&dir);
                 } else {
                     self.push_state_to_ui(Some(UiToast {
                         kind: "error".into(),
@@ -3384,6 +3453,7 @@ fn shuffle_start_index(ticks_100ns: u64, nonce: u64) -> usize {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn windows_ui_language_detection_uses_supported_languages_and_falls_back_to_english() {
         assert_eq!(language_from_windows_lang_id(0x0804), "zh-CN"); // Chinese (PRC)
@@ -3393,6 +3463,7 @@ mod tests {
         assert_eq!(language_from_windows_lang_id(0x0411), "en"); // Japanese
     }
 
+    #[cfg(windows)]
     #[test]
     fn ui_browser_args_stay_under_webview2_length_limit() {
         assert!(

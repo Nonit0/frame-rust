@@ -68,11 +68,39 @@
     custom: "preset.custom",
   };
 
+  // The page is served as `frameui://localhost/` by WebKitGTK and as
+  // `https://frameui.localhost/` by WebView2.
+  const IS_LINUX = window.location.protocol === "frameui:";
+  document.documentElement.dataset.platform = IS_LINUX ? "linux" : "windows";
+
+  // Wording that differs on Linux. Catalogs translate it under `<key>.linux`.
+  const LINUX_TEXT = {
+    "inspector.openFolderTitle": "Open in file manager",
+    "music.subtitle": "Native low-power wallpaper reacting to Spotify or any player that supports MPRIS, using local album art. It makes no network requests and does not start a browser engine.",
+    "music.vizToggleHint": "When disabled, audio capture and FFT analysis are completely stopped for lowest CPU usage.",
+    "music.showArtHint": "Displays the cover art supplied by the player (no external cover lookup).",
+    "music.disclaimer": "Runs 100% locally via MPRIS on the session D-Bus and optional PulseAudio or PipeWire capture. No account sign-in, API keys, or external cover/lyrics lookups are used.",
+    "ob.startWindows": "Start at login",
+    "settings.startWindows": "Start at login",
+    "settings.appRulePlaceholder": "e.g. firefox, obs, vlc",
+    "toast.autostartEnabled": "Start at login enabled",
+    "toast.autostartDisabled": "Start at login disabled",
+    "yt.libmpvMissing": "libmpv.so.2 not found (Download works; Direct Stream needs libmpv).",
+    "yt.libmpvNote": "Direct Stream requires <code>libmpv.so.2</code> (not found; on Debian, Ubuntu and Mint it is in the <code>libmpv2</code> package). You can still use <strong>Download &amp; Save</strong> for shorter videos.",
+    "yt.toolMissingDetail": "Install yt-dlp with pipx, your package manager or GitHub Releases, make sure it is on PATH or set FRAME_YTDLP_PATH, then click Recheck Tools. frame-rust does not bundle yt-dlp.",
+    "yt.downloadFromGithubTitle": "Open the official yt-dlp GitHub Releases page",
+  };
+
   function t(key, fallback, vars) {
     const dict = i18n.translations;
-    const raw = dict && Object.prototype.hasOwnProperty.call(dict, key)
-      ? dict[key]
-      : (fallback != null ? fallback : key);
+    const has = (name) => dict && Object.prototype.hasOwnProperty.call(dict, name);
+    const linux = IS_LINUX && Object.prototype.hasOwnProperty.call(LINUX_TEXT, key);
+    let raw;
+    if (linux) {
+      raw = has(`${key}.linux`) ? dict[`${key}.linux`] : LINUX_TEXT[key];
+    } else {
+      raw = has(key) ? dict[key] : (fallback != null ? fallback : key);
+    }
     let out = raw != null ? String(raw) : "";
     if (vars) {
       out = out.replace(/\{(\w+)\}/g, (match, name) => (
@@ -223,8 +251,10 @@
     applyLanguage(desired);
   }
 
-  const WE_TYPES = ["Scene", "Video", "Web", "Application"];
-  const LIB_TYPES = ["Scene", "Video", "Web", "Application", "Live2D"];
+  // Application wallpapers are Windows executables, so Linux does not list them.
+  const APPLICATION_TYPES = IS_LINUX ? [] : ["Application"];
+  const WE_TYPES = ["Scene", "Video", "Web", ...APPLICATION_TYPES];
+  const LIB_TYPES = ["Scene", "Video", "Web", ...APPLICATION_TYPES, "Live2D"];
   const WE_RATINGS = ["Everyone", "Questionable", "Mature"];
   const WE_RESOLUTIONS = [
     "1920 x 1080",
@@ -2991,7 +3021,8 @@
     if (!exe) return;
     exe = exe.split(/[\\/]/).pop().trim().toLowerCase();
     if (!exe) return;
-    if (!exe.endsWith(".exe")) exe += ".exe";
+    if (IS_LINUX) exe = exe.replace(/\.exe$/, "");
+    else if (!exe.endsWith(".exe")) exe += ".exe";
     const existing = state.appRulesDraft.find((r) => r.exe_name.toLowerCase() === exe);
     if (existing) {
       existing.action = action;
@@ -4449,6 +4480,7 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     captureI18nDefaults();
+    if (IS_LINUX) applyTranslations();
     wireEvents();
     wireNetworkMonitor();
     post({ cmd: "bootstrap" });
