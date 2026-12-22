@@ -1,14 +1,60 @@
 # Experimental Linux support (x86_64)
 
-Linux support covers headless tools and experimental Wayland desktop wallpapers on x86_64. The Windows application and
-release workflows retain their existing behavior.
+On X11 frame-rust offers the library window, the tray icon and every wallpaper type except Windows applications. On
+Wayland it only offers the command line wallpapers described below. The headless tools need no desktop at all. The
+Windows application and release workflows retain their existing behavior.
+
+## Linux Mint, Ubuntu and Debian (X11)
+
+Developed and tested on Linux Mint 22 with Cinnamon.
+
+```sh
+sudo apt install build-essential pkg-config libasound2-dev libwayland-dev \
+  libgtk-3-dev libwebkit2gtk-4.1-dev libmpv2
+cargo build --release --locked -p frame-ui -p frame-tools
+scripts/install-linux.sh
+```
+
+The script copies the program to `~/.local/opt/frame-rust` and adds it to the
+application menu, without root. Run it again to update, or with `--uninstall`
+to remove the program and keep the settings and library. It does not enable
+"Start at login"; that switch is in Settings, Library & System.
+
+YouTube wallpapers also need `yt-dlp` and, to join downloaded video and audio,
+`ffmpeg`.
+
+### How it works on X11
+
+- One window per monitor, below every other window and below the icons of
+  `nemo-desktop`. It takes no focus or clicks and is on every workspace.
+- Rendering pauses behind a full-screen or maximized window, while the screen
+  is locked or off, and on battery. Settings has a switch for each case.
+- The integrated GPU is preferred. `--high-perf` or Settings selects the other one.
+- Audio-reactive wallpapers record the monitor of the default output through the
+  PulseAudio protocol, which PipeWire also speaks. Now Playing and the media API
+  of web wallpapers use MPRIS. Only cover art stored on disk is shown, because
+  frame-rust does not download the covers that some players publish as web links.
+- Web wallpapers run in WebKitGTK, not Chromium, so some may look different.
+- Ctrl+Alt+P pauses, Ctrl+Alt+M mutes and Ctrl+Alt+N changes the wallpaper.
+
+### Wallpaper Engine scenes
+
+Scenes from the Workshop need the shared assets of a Wallpaper Engine
+installation. A Steam library is detected automatically. Otherwise choose the
+`wallpaper_engine/assets` folder in Settings, Library & System, or pass it with
+`--we-assets <path>` or `FRAME_WE_ASSETS`:
+
+```sh
+frame-tools run-scene /path/to/workshop/content/431960/<id> \
+  --we-assets /path/to/wallpaper_engine/assets --seconds 30
+```
 
 ## Arch Linux dependencies
 
-Install the build tools, ALSA headers, Vulkan loader and fallback fonts:
+Install the build tools, ALSA headers, GTK, WebKitGTK, Vulkan loader and fallback fonts:
 
 ```sh
-sudo pacman -S --needed base-devel alsa-lib wayland vulkan-icd-loader ttf-dejavu
+sudo pacman -S --needed base-devel alsa-lib wayland gtk3 webkit2gtk-4.1 vulkan-icd-loader ttf-dejavu
 ```
 
 Use stable Rust with Cargo, rustfmt and Clippy. If you manage Rust through
@@ -27,15 +73,12 @@ Lavapipe ICD. Neither X11 nor a Wayland compositor is required for headless rend
 ## Build and test
 
 ```sh
-cargo build --locked -p frame-tools
-cargo check --locked -p frame-pkg -p frame-scene -p frame-script -p frame-render \
-  -p frame-audio -p frame-video -p frame-desktop-host -p frame-tools
+cargo build --locked -p frame-ui -p frame-tools
 cargo xtask ci
 ```
 
-On Linux `cargo xtask ci` runs workspace formatting, strict Clippy and tests
-for the supported packages and `xtask`. It uses `--locked` for Clippy and tests.
-The UI and web crates remain workspace members. To lock the entry point too,
+On Linux `cargo xtask ci` runs workspace formatting, strict Clippy and tests.
+It uses `--locked` for Clippy and tests. To lock the entry point too,
 run `cargo run --locked --package xtask -- ci`, as the Linux CI job does.
 To run only the synthetic CLI smoke test, use
 `cargo test --locked -p frame-tools --test linux_headless`.
@@ -177,17 +220,15 @@ and live scale changes have not been verified on Hyprland.
 
 ## Limitations
 
-- On GNOME, scene/Live2D/color/video wallpapers run through the desktop host above.
-  WebView, tray, input forwarding, pause policies and application embedding
-  are unsupported. On layer-shell, global cursor tracking is also unavailable.
+- Windows applications (`.exe`) cannot be used as wallpapers, and the updater for
+  the Windows installer is hidden.
+- On Wayland, web wallpapers, input forwarding and pause policies are
+  unsupported. On layer-shell, global cursor tracking is also unavailable.
   Hyprland support is experimental; see the verification coverage above.
 - Embedded MP4 scene textures are unsupported.
-- WASAPI loopback capture, other-application audio detection and SMTC media
-  metadata are unsupported. FFT processing and scene sound decoding remain
-  available; physical Linux audio output is not part of this compatibility slice.
 - Linux text rendering uses scene fonts or common system fallback fonts.
   Text metrics may differ from Windows fonts.
-- No Linux UI, X11 integration, PipeWire, or packaging.
+- X11 desktops other than Cinnamon have not been tested.
+- There are no prebuilt Linux packages.
 
-Multi-monitor spanning and compositor-specific pause and media integration remain
-out of scope.
+Multi-monitor spanning and compositor-specific pause on Wayland remain out of scope.

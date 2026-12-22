@@ -132,7 +132,7 @@ cargo build --release -p frame-ui -p frame-tools
 
 ## Building from Source & CLI
 
-Requires Windows 10/11, the **Rust** stable toolchain (Edition 2024), and MSVC Build Tools:
+On Linux (experimental), follow [docs/linux.md](docs/linux.md). Requires Windows 10/11, the **Rust** stable toolchain (Edition 2024), and MSVC Build Tools:
 
 ```powershell
 # Builds the desktop app (target\release\frame-ui.exe, packaged as frame-rust.exe in releases)
