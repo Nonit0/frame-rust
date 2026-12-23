@@ -288,7 +288,7 @@ impl SwContext {
             )));
         }
         // The fourth byte of `rgb0` is undefined.
-        for pixel in frame.data.chunks_exact_mut(4) {
+        for pixel in frame.data.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
         Ok(())
