@@ -1645,6 +1645,19 @@ enum SceneNode {
     ScriptController(Box<PreparedScriptController>),
 }
 
+impl SceneNode {
+    /// The node's own visibility, without its parents.
+    const fn own_visible(&self) -> bool {
+        match self {
+            Self::Image(layer) => layer.visible.get(),
+            Self::Model3D(model) => model.visible.get(),
+            Self::Particle(particle) => particle.visible.get(),
+            Self::Text(text) => text.visible.get(),
+            Self::ScriptController(controller) => controller.visible.get(),
+        }
+    }
+}
+
 /// Transform hierarchy entry for a scene object with an `id`, enabling live per-frame
 /// parent-child and `.mdl` `MDAT` puppet-attachment transform resolution.
 struct SceneTransformEntry {
@@ -1652,6 +1665,10 @@ struct SceneTransformEntry {
     attachment: Option<String>,
     node_index: Option<usize>,
     static_local: Mat4,
+    /// Visibility from `scene.json`, for objects without a node of their own and for composite
+    /// sources, whose node is always marked visible.
+    static_visible: bool,
+    is_composite_source: bool,
 }
 
 struct TransformEvalScratch {
@@ -1698,6 +1715,8 @@ pub struct SceneRenderer {
     transform_entries: Vec<SceneTransformEntry>,
     transform_by_id: HashMap<u64, usize>,
     node_parents: Vec<Option<(u64, Option<String>)>>,
+    /// Per node: whether all of its parents are visible in the current frame.
+    node_ancestors_visible: Vec<Cell<bool>>,
     has_parented_nodes: bool,
     transform_scratch: RefCell<TransformEvalScratch>,
     dynamic_templates: HashMap<String, DynamicAssetTemplate>,
@@ -2323,10 +2342,12 @@ impl SceneRenderer {
                 .as_ref()
                 .and_then(|d| dynamic_to_bool(d, &user_props))
                 .unwrap_or(true);
-            let initial_visible = composite_source.is_some()
+            // The layer's own flag; hidden parents are applied live by `update_inherited_visibility`.
+            let initial_visible = composite_source.is_some() || visible;
+            let shown_at_load = composite_source.is_some()
                 || (visible && is_ancestor_visible(obj.parent, &obj_by_id, &user_props));
-            let can_become_visible = obj_can_become_visible(obj);
-            if !initial_visible {
+            let can_become_visible = self_or_ancestor_can_become_visible(obj, &obj_by_id);
+            if !shown_at_load {
                 let keep_drawable = (has_dynamic_layer_scripts || can_become_visible)
                     && matches!(
                         obj.kind(),
@@ -3551,12 +3572,12 @@ impl SceneRenderer {
             let direct_swapchain_final = scene_rt.is_some()
                 && !active_bloom
                 && !has_color_adjust
-                && initial_visible
+                && shown_at_load
                 && !has_dynamic_layer_scripts
                 && last_drawable_idx == Some(idx)
                 && is_fullscreen_compose
                 && !has_puppet
-                && !obj.visible.as_ref().is_some_and(DynamicValue::has_script)
+                && !can_become_visible
                 && !obj.alpha.as_ref().is_some_and(DynamicValue::has_script);
 
             if !visible_effects.is_empty() {
@@ -4267,6 +4288,12 @@ impl SceneRenderer {
                 attachment: obj.attachment.clone(),
                 node_index: node_index_by_doc_idx.get(&doc_idx).copied(),
                 static_local,
+                static_visible: obj
+                    .visible
+                    .as_ref()
+                    .and_then(|d| dynamic_to_bool(d, &user_props))
+                    .unwrap_or(true),
+                is_composite_source: composite_sources.contains_key(&doc_idx),
             });
             transform_by_id.insert(id, entry_idx);
         }
@@ -4279,6 +4306,7 @@ impl SceneRenderer {
             })
             .collect();
         let has_parented_nodes = node_parents.iter().any(Option::is_some);
+        let node_ancestors_visible = vec![Cell::new(true); nodes.len()];
         let transform_scratch = RefCell::new(TransformEvalScratch {
             world_mats: vec![Mat4::identity(); transform_entries.len()],
             visit_state: vec![0u8; transform_entries.len()],
@@ -4487,6 +4515,7 @@ impl SceneRenderer {
             transform_entries,
             transform_by_id,
             node_parents,
+            node_ancestors_visible,
             has_parented_nodes,
             transform_scratch,
             dynamic_templates,
@@ -4562,11 +4591,12 @@ impl SceneRenderer {
         let mut layers = self
             .nodes
             .iter()
-            .filter_map(|node| match node {
-                SceneNode::Image(layer) => Some(layer),
+            .enumerate()
+            .filter_map(|(index, node)| match node {
+                SceneNode::Image(layer) => Some((index, layer)),
                 _ => None,
             })
-            .filter(|layer| {
+            .filter(|(_, layer)| {
                 layer
                     .passes
                     .iter()
@@ -4575,8 +4605,8 @@ impl SceneRenderer {
             .peekable();
         // Sampled by something other than an image layer: assume it is visible.
         layers.peek().is_none()
-            || layers.any(|layer| {
-                layer.visible.get()
+            || layers.any(|(index, layer)| {
+                self.is_node_shown(index)
                     && (layer.fullscreen || layer.passes.len() > 1 || layer.alpha.get() > 1e-4)
             })
     }
@@ -4871,12 +4901,47 @@ impl SceneRenderer {
         }
     }
 
+    /// Recomputes whether the parents of each node are visible. Scripts and timelines can show or
+    /// hide a parent at any time, and its children follow it.
+    fn update_inherited_visibility(&self) {
+        for (ni, parent_spec) in self.node_parents.iter().enumerate() {
+            let is_composite_source = matches!(
+                &self.nodes[ni],
+                SceneNode::Image(layer) if layer.composite_into.is_some()
+            );
+            let mut parent_id = parent_spec.as_ref().map(|(pid, _)| *pid);
+            let mut shown = true;
+            // Same depth limit as `is_ancestor_visible`, which also stops cycles.
+            for _ in 0..16 {
+                let Some(entry) = parent_id
+                    .filter(|_| shown && !is_composite_source)
+                    .and_then(|pid| self.transform_by_id.get(&pid))
+                    .map(|&idx| &self.transform_entries[idx])
+                else {
+                    break;
+                };
+                shown = match entry.node_index {
+                    Some(parent) if !entry.is_composite_source => self.nodes[parent].own_visible(),
+                    _ => entry.static_visible,
+                };
+                parent_id = entry.parent_id;
+            }
+            self.node_ancestors_visible[ni].set(shown);
+        }
+    }
+
+    /// Whether the node at `index` and all of its parents are visible.
+    fn is_node_shown(&self, index: usize) -> bool {
+        self.nodes[index].own_visible() && self.node_ancestors_visible[index].get()
+    }
+
     /// Recomputes live `parent_transform` matrices for every parented node in the scene,
     /// including dynamic parent transforms and `.mdl` `MDAT` animated puppet bone attachments.
     fn update_parent_transforms(&self, time_sec: f32, parallax_dx: f32, parallax_dy: f32) {
         if !self.has_parented_nodes {
             return;
         }
+        self.update_inherited_visibility();
         let mut sc = self.transform_scratch.borrow_mut();
         sc.visit_state.fill(0);
 
@@ -5493,11 +5558,12 @@ impl SceneRenderer {
                 shadow_matrices[light_idx] = light_mat;
                 active_mask |= 1u32 << light_idx;
 
-                for node in &self.nodes {
+                for (node_idx, node) in self.nodes.iter().enumerate() {
                     let SceneNode::Model3D(m3d) = node else {
                         continue;
                     };
-                    if !m3d.cast_shadow || !m3d.visible.get() || m3d.alpha.get() <= 1e-4 {
+                    if !m3d.cast_shadow || !self.is_node_shown(node_idx) || m3d.alpha.get() <= 1e-4
+                    {
                         continue;
                     }
                     let o = m3d.origin.get();
@@ -5594,11 +5660,11 @@ impl SceneRenderer {
         // On-demand half-res screen-space ambient occlusion pass (`SCENESSAO=1`, 0 cost when off).
         let ssao_texel = if let Some(ref ssao) = self.ssao_pass {
             let mut ssao_draws: Vec<(&PreparedModelSubmesh, u32)> = Vec::new();
-            for node in &self.nodes {
+            for (node_idx, node) in self.nodes.iter().enumerate() {
                 let SceneNode::Model3D(m3d) = node else {
                     continue;
                 };
-                if !m3d.visible.get() || m3d.alpha.get() <= 1e-4 {
+                if !self.is_node_shown(node_idx) || m3d.alpha.get() <= 1e-4 {
                     continue;
                 }
                 let o = m3d.origin.get();
@@ -5719,12 +5785,12 @@ impl SceneRenderer {
                     })
             });
             let mut ref_draws: Vec<&PreparedModelSubmesh> = Vec::new();
-            for node in &self.nodes {
+            for (node_idx, node) in self.nodes.iter().enumerate() {
                 let SceneNode::Model3D(m3d) = node else {
                     continue;
                 };
                 let m3d_alpha = m3d.alpha.get();
-                if !m3d.reflected || !m3d.visible.get() || m3d_alpha <= 1e-4 {
+                if !m3d.reflected || !self.is_node_shown(node_idx) || m3d_alpha <= 1e-4 {
                     continue;
                 }
                 let m3d_origin = m3d.origin.get();
@@ -6239,7 +6305,7 @@ impl SceneRenderer {
             let layer = match node {
                 SceneNode::ScriptController(_) => continue,
                 SceneNode::Particle(pn) => {
-                    if !pn.visible.get() || pn.alpha.get() <= 1e-4 {
+                    if !self.is_node_shown(node_idx) || pn.alpha.get() <= 1e-4 {
                         continue;
                     }
                     let pl = &pn.layer;
@@ -6311,7 +6377,7 @@ impl SceneRenderer {
                     if self.skip_text {
                         continue;
                     }
-                    let visible = tl.visible.get();
+                    let visible = self.is_node_shown(node_idx);
                     let alpha = tl.alpha.get();
                     if !visible || alpha <= 1e-4 {
                         continue;
@@ -6349,7 +6415,7 @@ impl SceneRenderer {
                     continue;
                 }
                 SceneNode::Model3D(m3d) => {
-                    let visible = m3d.visible.get();
+                    let visible = self.is_node_shown(node_idx);
                     let alpha = m3d.alpha.get();
                     if !visible || alpha <= 1e-4 {
                         continue;
@@ -6504,8 +6570,8 @@ impl SceneRenderer {
 
             // Skip a composite source while no visible layer samples it.
             if let Some((_, shared)) = &layer.composite_into
-                && !self.nodes.iter().any(|node| {
-                    matches!(node, SceneNode::Image(user) if user.visible.get()
+                && !self.nodes.iter().enumerate().any(|(user_idx, node)| {
+                    matches!(node, SceneNode::Image(user) if self.is_node_shown(user_idx)
                     && user.passes.iter().any(|pass| {
                         pass.textures.iter().any(|t| Arc::ptr_eq(t, shared))
                     }))
@@ -6514,7 +6580,7 @@ impl SceneRenderer {
                 continue;
             }
 
-            let layer_visible = layer.visible.get();
+            let layer_visible = self.is_node_shown(node_idx);
             let layer_alpha = layer.alpha.get();
             // Opacity applies to the layer's own image, before its effects. Effects that write their
             // own alpha (light shafts) stay visible on a fully transparent layer.
@@ -10611,7 +10677,7 @@ fn preload_scene_textures_parallel(
 
     for obj in &doc.objects {
         let vis = has_dynamic_layer_scripts
-            || obj_can_become_visible(obj)
+            || self_or_ancestor_can_become_visible(obj, obj_by_id)
             || (obj
                 .visible
                 .as_ref()
@@ -11703,6 +11769,18 @@ fn blend_state_from_we(blending: Option<&str>) -> wgpu::BlendState {
     }
 }
 
+/// Returns `true` when `obj` or one of its parents can change its visibility at runtime.
+fn self_or_ancestor_can_become_visible(
+    obj: &SceneObject,
+    obj_by_id: &HashMap<u64, &SceneObject>,
+) -> bool {
+    std::iter::successors(Some(obj), |o| {
+        o.parent.and_then(|id| obj_by_id.get(&id).copied())
+    })
+    .take(17)
+    .any(obj_can_become_visible)
+}
+
 fn is_ancestor_visible(
     mut parent_id: Option<u64>,
     obj_by_id: &HashMap<u64, &SceneObject>,
@@ -12345,6 +12423,51 @@ void main() {
             f0, f1,
             "expected rendered text pixels to change between '11:11' and '88:88'"
         );
+    }
+
+    /// Renders a white text whose parent has the given `visible` value, at 0.1 s and 1 s, and
+    /// returns whether the text is on screen.
+    fn child_text_shown(parent_visible: &str) -> [bool; 2] {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless gpu");
+        let scene_json = format!(
+            r#"{{
+                "general": {{
+                    "clearcolor": "0 0 0",
+                    "orthogonalprojection": {{ "width": 256, "height": 128 }}
+                }},
+                "objects": [
+                    {{ "id": 1, "name": "Window", "origin": "128 64 0", "size": "10 10",
+                       "text": {{ "value": "" }}, "visible": {parent_visible} }},
+                    {{ "id": 2, "name": "Content", "parent": 1, "origin": "0 0 0",
+                       "size": "240 100", "pointsize": 36.0, "horizontalalign": "center",
+                       "verticalalign": "center", "color": "1 1 1",
+                       "text": {{ "value": "88:88" }} }}
+                ]
+            }}"#
+        );
+        let pkg_bytes = build_synthetic_pkg("PKGV0002", &[("scene.json", scene_json.as_bytes())]);
+        let pkg = PkgArchive::from_bytes(pkg_bytes).unwrap();
+        let assets = SceneAssetSource::from_parts(Some(pkg), None, None);
+        let renderer = SceneRenderer::load_offscreen(&gpu, &assets).expect("load scene");
+        [0.1, 1.0].map(|time| {
+            let pixels = renderer.render_to_rgba(&gpu, 256, 128, time, None).unwrap();
+            pixels.as_chunks::<4>().0.iter().any(|px| px[0] > 128)
+        })
+    }
+
+    #[test]
+    fn children_follow_a_parent_that_scripts_show_or_hide() {
+        assert_eq!(child_text_shown("true"), [true, true]);
+        assert_eq!(child_text_shown("false"), [false, false]);
+        let shown_later = r#"{ "value": false, "script": "export function update(v) { return engine.runtime > 0.5; }" }"#;
+        assert_eq!(child_text_shown(shown_later), [false, true]);
+        let hidden_later = r#"{ "value": true, "script": "export function update(v) { return engine.runtime < 0.5; }" }"#;
+        assert_eq!(child_text_shown(hidden_later), [true, false]);
+        // A user option that starts as `false`, whose script then shows the window.
+        let from_properties = r#"{ "value": false, "script": "export function applyUserProperties(p) { thisLayer.visible = true; }" }"#;
+        assert_eq!(child_text_shown(from_properties), [true, true]);
     }
 
     #[test]
