@@ -1087,6 +1087,7 @@ dependencies = [
  "frame-pkg",
  "frame-scene",
  "frame-script",
+ "frame-video",
  "image",
  "mocari",
  "naga",
@@ -1165,6 +1166,7 @@ dependencies = [
  "khronos-egl",
  "libloading 0.9.1",
  "raw-window-handle",
+ "rustix",
  "tracing",
 ]
 

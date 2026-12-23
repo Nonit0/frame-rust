@@ -11,6 +11,8 @@ pub mod player;
 pub mod scaling;
 
 pub use error::{Result, VideoError};
+#[cfg(target_os = "linux")]
+pub use linux::frames::{FrameDecoder, RgbaFrame};
 pub use mpv_ffi::MpvLibrary;
 #[cfg(any(windows, target_os = "linux"))]
 pub use mpv_ffi::{

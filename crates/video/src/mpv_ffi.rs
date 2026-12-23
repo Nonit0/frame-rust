@@ -50,6 +50,9 @@ pub const MPV_EVENT_END_FILE: c_int = 7;
 /// File loaded and ready for playback (`mpv_event_id::MPV_EVENT_FILE_LOADED`).
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 
+/// Playback resumed after a seek or load (`mpv_event_id::MPV_EVENT_PLAYBACK_RESTART`).
+pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
+
 /// `mpv_end_file_reason` values from `include/mpv/client.h`.
 pub const MPV_END_FILE_REASON_EOF: c_int = 0;
 /// Playback stopped by command (`mpv_end_file_reason::MPV_END_FILE_REASON_STOP`).
@@ -86,6 +89,8 @@ pub enum MpvEventKind {
     StartFile,
     /// `MPV_EVENT_FILE_LOADED`.
     FileLoaded,
+    /// `MPV_EVENT_PLAYBACK_RESTART`.
+    PlaybackRestart,
     /// `MPV_EVENT_END_FILE` with `reason` and `error` copied out safely.
     EndFile {
         /// `MPV_END_FILE_REASON_*`.
@@ -154,11 +159,23 @@ pub mod render_param {
     pub const X11_DISPLAY: c_int = 8;
     /// `MPV_RENDER_PARAM_WL_DISPLAY`: `struct wl_display*`.
     pub const WL_DISPLAY: c_int = 9;
+    /// `MPV_RENDER_PARAM_SW_SIZE`: `int[2]`.
+    pub const SW_SIZE: c_int = 17;
+    /// `MPV_RENDER_PARAM_SW_FORMAT`: `char*`, e.g. `rgb0`.
+    pub const SW_FORMAT: c_int = 18;
+    /// `MPV_RENDER_PARAM_SW_STRIDE`: `size_t*`.
+    pub const SW_STRIDE: c_int = 19;
+    /// `MPV_RENDER_PARAM_SW_POINTER`: `void*` to the first pixel.
+    pub const SW_POINTER: c_int = 20;
 }
 
 /// `MPV_RENDER_API_TYPE_OPENGL` (`"opengl"`), NUL-terminated for C.
 #[cfg(target_os = "linux")]
 pub const RENDER_API_TYPE_OPENGL: &[u8] = b"opengl\0";
+
+/// `MPV_RENDER_API_TYPE_SW` (`"sw"`), NUL-terminated for C.
+#[cfg(target_os = "linux")]
+pub const RENDER_API_TYPE_SW: &[u8] = b"sw\0";
 
 /// `MPV_RENDER_UPDATE_FRAME`: a new video frame must be rendered.
 #[cfg(target_os = "linux")]
@@ -694,6 +711,7 @@ impl MpvHandle {
                 MPV_EVENT_SHUTDOWN => events.push(MpvEventKind::Shutdown),
                 MPV_EVENT_START_FILE => events.push(MpvEventKind::StartFile),
                 MPV_EVENT_FILE_LOADED => events.push(MpvEventKind::FileLoaded),
+                MPV_EVENT_PLAYBACK_RESTART => events.push(MpvEventKind::PlaybackRestart),
                 MPV_EVENT_END_FILE if !data.is_null() => {
                     // SAFETY: When `event_id == MPV_EVENT_END_FILE`, `data` points to a valid
                     // `MpvEventEndFile` owned by `self.raw` until the next `mpv_wait_event` call.

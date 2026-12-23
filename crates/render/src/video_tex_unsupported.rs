@@ -1,4 +1,4 @@
-//! Embedded MP4 texture decoding requires Windows Media Foundation.
+//! Embedded MP4 texture decoding exists only for Windows (Media Foundation) and Linux (libmpv).
 
 use crate::{GpuContext, GpuTexture};
 

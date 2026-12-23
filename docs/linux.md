@@ -219,7 +219,7 @@ and live scale changes have not been verified on Hyprland.
 - Windows applications (`.exe`) cannot be used as wallpapers, and the updater for
   the Windows installer is hidden.
 - On Wayland one wallpaper cannot span several monitors.
-- Embedded MP4 scene textures are unsupported.
+- Embedded MP4 scene textures are decoded by libmpv on the CPU.
 - Linux text rendering uses scene fonts or common system fallback fonts.
   Text metrics may differ from Windows fonts.
 - KDE Plasma on X11, COSMIC and Cinnamon on Wayland have not been tested. The
@@ -230,4 +230,4 @@ and live scale changes have not been verified on Hyprland.
 `scripts/package-linux.sh` builds `dist/` from a release build: a `tar.gz` and, with
 [nfpm](https://nfpm.goreleaser.com) installed, `.deb`, `.rpm` and Arch packages. The
 `Linux packages` workflow does it on Ubuntu 22.04, so that the result runs with
-glibc 2.35 or newer, and publishes a release for tags like `linux-v2.5.2-1`.
+glibc 2.35 or newer, and publishes a release for tags like `linux-v2.5.2-2`.

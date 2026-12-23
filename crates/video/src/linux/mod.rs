@@ -5,6 +5,7 @@
 //! `wl_surface` or X11 window. This module applies the mpv option set and starts the render thread.
 
 mod egl;
+pub(crate) mod frames;
 mod render;
 
 use std::sync::Arc;

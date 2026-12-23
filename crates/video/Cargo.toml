@@ -18,4 +18,5 @@ raw-window-handle = "0.6.2"
 [target."cfg(target_os = \"linux\")".dependencies]
 tracing = "0.1.44"
 libloading = "0.9.1"
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "std"] }
 khronos-egl = { version = "6.0.0", features = ["dynamic"] }
