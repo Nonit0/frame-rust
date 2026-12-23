@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use frame_scene::WallpaperProject;
@@ -74,6 +75,8 @@ pub struct WebWallpaperConfig {
     pub dpi_scale: f32,
     /// Optional CSS `filter` string for per-wallpaper color/tone adjustments (#11).
     pub css_filter: Option<String>,
+    /// Optional CSS `transform` string for per-wallpaper horizontal/vertical flip (#93).
+    pub css_transform: Option<String>,
     /// Where the page goes on Wayland, which has no windows inside windows of another toolkit.
     /// `None` on Windows and X11: the page is a child of the parent window.
     pub wayland: Option<WaylandPlacement>,
@@ -107,6 +110,7 @@ pub struct WebWallpaperView {
     wants_audio: bool,
     wants_media: bool,
     needs_media_resync: bool,
+    dom_ready: Arc<AtomicBool>,
     ipc_inbox: Arc<Mutex<Vec<WebIpcMessage>>>,
     directory_bindings: BTreeMap<String, PathBuf>,
     random_counter: usize,
@@ -157,11 +161,21 @@ impl WebWallpaperView {
                 "\n;(function(){{var f={filter_json};function applyFilter(){{if(document.documentElement)document.documentElement.style.filter=f;}}applyFilter();document.addEventListener('DOMContentLoaded',applyFilter,{{once:true}});}})();\n"
             ));
         }
+        if let Some(ref transform) = config.css_transform
+            && !transform.trim().is_empty()
+        {
+            let transform_json = serde_json::to_string(transform).unwrap_or_else(|_| "\"\"".into());
+            preload_js.push_str(&format!(
+                "\n;(function(){{var t={transform_json};function applyFlip(){{if(document.documentElement){{document.documentElement.style.transform=t;document.documentElement.style.transformOrigin='center center';}}}}applyFlip();document.addEventListener('DOMContentLoaded',applyFlip,{{once:true}});}})();\n"
+            ));
+        }
         let root_for_protocol = config.root_dir.clone();
         let entry_url = build_entry_url(&config.entry_file);
 
         let ipc_inbox: Arc<Mutex<Vec<WebIpcMessage>>> = Arc::new(Mutex::new(Vec::new()));
         let ipc_sink = Arc::clone(&ipc_inbox);
+        let dom_ready = Arc::new(AtomicBool::new(false));
+        let dom_ready_sink = Arc::clone(&dom_ready);
 
         let bounds = Rect {
             position: PhysicalPosition::new(0, 0).into(),
@@ -183,6 +197,7 @@ impl WebWallpaperView {
             let mut web_context = WebContext::new(Some(data_dir.clone()));
             let root_for_protocol = root_for_protocol.clone();
             let ipc_sink = Arc::clone(&ipc_sink);
+            let dom_ready_sink = Arc::clone(&dom_ready_sink);
             let builder = WebViewBuilder::new_with_web_context(&mut web_context)
                 .with_bounds(bounds)
                 .with_background_color((0, 0, 0, 255))
@@ -197,6 +212,7 @@ impl WebWallpaperView {
                         let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                         let parsed = match msg_type {
                             "domReady" => {
+                                dom_ready_sink.store(true, Ordering::Release);
                                 if val
                                     .get("hasCrossOriginIframe")
                                     .and_then(Value::as_bool)
@@ -278,6 +294,7 @@ impl WebWallpaperView {
             wants_audio: false,
             wants_media: false,
             needs_media_resync: false,
+            dom_ready,
             ipc_inbox,
             directory_bindings: BTreeMap::new(),
             random_counter: 0,
@@ -322,6 +339,12 @@ impl WebWallpaperView {
     #[must_use]
     pub const fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// Returns `true` once the hosted web page has posted its initial `domReady` IPC event.
+    #[must_use]
+    pub fn is_dom_ready(&self) -> bool {
+        self.dom_ready.load(Ordering::Acquire)
     }
 
     /// Returns `true` if the web page called `window.wallpaperRegisterAudioListener`.

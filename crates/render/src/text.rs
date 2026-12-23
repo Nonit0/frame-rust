@@ -8,13 +8,13 @@
 
 use std::cell::RefCell;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use fontdue::layout::{
     CoordinateSystem, HorizontalAlign, Layout, LayoutSettings, TextStyle, VerticalAlign, WrapStyle,
 };
 use fontdue::{Font, FontSettings};
-use frame_scene::{SceneObject, parse_vec2_str};
+use frame_scene::{DynamicValue, SceneObject, parse_vec2_str};
 use serde_json::Value;
 use wgpu::util::DeviceExt;
 
@@ -173,6 +173,21 @@ pub struct TextQuadRenderer {
     pipeline: wgpu::RenderPipeline,
     gpu_res: RefCell<TextGpuResources>,
     last_text: RefCell<Option<String>>,
+    last_tint: RefCell<Option<[u8; 3]>>,
+}
+
+/// Lines a script can write in a text layer that does not limit them and has effects, whose
+/// texture cannot grow later.
+const LIVE_TEXT_ROWS: usize = 4;
+
+/// Whether every effect of a text layer looks the same whatever the size of its texture: those that
+/// only read the pixels around each one, or change its color.
+fn effects_ignore_text_size(obj: &SceneObject) -> bool {
+    const LOCAL_EFFECTS: [&str; 5] = ["blur", "outline", "chromatic", "color", "tint"];
+    obj.effects.iter().all(|effect| {
+        let name = effect.file.rsplit('/').nth(1).unwrap_or_default();
+        LOCAL_EFFECTS.iter().any(|local| name.contains(local))
+    })
 }
 
 impl TextQuadRenderer {
@@ -329,12 +344,29 @@ impl TextQuadRenderer {
             .horizontal_line_metrics(px_size)
             .map_or(px_size * 1.25, |m| m.new_line_size.max(px_size));
         let (target_w, target_h) = if fixed_size {
-            // For effect-bearing Text layers, honor WE's exact authored box + bleed padding so
-            // UV-space effects (`perspective`, `fade`, `blur`, `glow`) align 1:1 with the editor.
-            (
-                (config.box_size[0] + config.padding * 2.0).max(px_size * 2.0),
-                (config.box_size[1] + config.padding * 2.0).max(line_h + 8.0),
-            )
+            // For effect-bearing Text layers, honor WE's authored box + bleed padding. When
+            // `limitwidth` is false (`max_width.is_none()`), also expand to fit unwrapped runtime
+            // text with headroom for wider day/month strings so scripts like `| T U E S D A Y |`
+            // or `22 DEC 2026` never wrap onto colliding lines (#93).
+            let mut tw = (config.box_size[0] + config.padding * 2.0).max(px_size * 2.0);
+            let mut th = (config.box_size[1] + config.padding * 2.0).max(line_h + 8.0);
+            if config.max_width.is_none() && !config.initial_text.is_empty() {
+                let (meas_w, meas_h) = measure_unwrapped_text(&font, &config, &config.initial_text);
+                tw = tw.max(meas_w * 1.35 + config.padding * 2.0 + 32.0);
+                th = th.max(meas_h + config.padding * 2.0 + 16.0);
+            }
+            // The placeholder says little about live text. When the effects do not depend on the size,
+            // leave room for it: the full width of a limited one, and the lines a script may write.
+            if effects_ignore_text_size(obj) {
+                if let Some(max) = config.max_width {
+                    tw = tw.max(max + config.padding * 2.0);
+                }
+                if obj.text.as_ref().is_some_and(DynamicValue::has_script) {
+                    let rows = config.max_rows.unwrap_or(LIVE_TEXT_ROWS) as f32;
+                    th = th.max(line_h * rows + 8.0);
+                }
+            }
+            (tw, th)
         } else {
             let tw = if let Some(mw) = config.max_width {
                 mw.max(config.box_size[0])
@@ -494,6 +526,7 @@ impl TextQuadRenderer {
             pipeline,
             gpu_res: RefCell::new(gpu_res),
             last_text: RefCell::new(None),
+            last_tint: RefCell::new(None),
         };
 
         // Rasterize initial text once at load time.
@@ -536,8 +569,27 @@ impl TextQuadRenderer {
     /// Re-rasterizes glyphs and uploads the GPU texture ONLY when `text` differs from the
     /// previously uploaded string. Returns `true` if there is visible content to draw.
     pub fn sync_text_if_changed(&self, gpu: &GpuContext, text: &str) -> bool {
+        self.sync_text_tinted_if_changed(gpu, text, [1.0, 1.0, 1.0])
+    }
+
+    /// Re-rasterizes glyphs tinted by `tint_rgb` (`color * brightness`) and uploads the GPU
+    /// texture ONLY when either `text` or the quantized RGB tint changed. Used by effect-bearing
+    /// Text layers whose downstream effect shaders sample `g_Texture0` directly without a `g_Color`
+    /// uniform (#93).
+    pub fn sync_text_tinted_if_changed(
+        &self,
+        gpu: &GpuContext,
+        text: &str,
+        tint_rgb: [f32; 3],
+    ) -> bool {
         let is_empty = text.is_empty() && !self.config.opaque_background;
-        let changed = self.last_text.borrow().as_deref() != Some(text);
+        let q_tint = [
+            (tint_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (tint_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (tint_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        let changed = self.last_text.borrow().as_deref() != Some(text)
+            || *self.last_tint.borrow() != Some(q_tint);
         if !changed {
             return !is_empty;
         }
@@ -569,12 +621,13 @@ impl TextQuadRenderer {
 
             // Allocate transiently only when the string changes (zero permanent RAM when idle).
             let mut buf = vec![0u8; (res.tex_width as usize) * (res.tex_height as usize) * 4];
-            rasterize_text_rgba(
+            rasterize_text_rgba_tinted(
                 &self.font,
                 &self.config,
                 text,
                 res.tex_width,
                 res.tex_height,
+                q_tint,
                 &mut buf,
             );
 
@@ -599,6 +652,7 @@ impl TextQuadRenderer {
             );
         }
         *self.last_text.borrow_mut() = Some(text.to_string());
+        *self.last_tint.borrow_mut() = Some(q_tint);
         !is_empty
     }
 
@@ -696,6 +750,7 @@ fn build_text_gpu_resources(
         texture_size: (tex_width, tex_height),
         image_size: (tex_width, tex_height),
         natural_size: (tex_width, tex_height),
+        flags: 0,
         uv_scale: [1.0, 1.0],
         is_bc_compressed: false,
         format: wgpu::TextureFormat::Rgba8Unorm,
@@ -774,6 +829,75 @@ fn build_text_gpu_resources(
     }
 }
 
+fn cjk_fallback_font() -> Option<&'static Font> {
+    static FALLBACK: OnceLock<Option<Font>> = OnceLock::new();
+    FALLBACK
+        .get_or_init(|| {
+            #[cfg(not(target_os = "linux"))]
+            let bytes = load_system_font_candidates(&[
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\msyh.ttf",
+                r"C:\Windows\Fonts\simhei.ttf",
+                r"C:\Windows\Fonts\meiryo.ttc",
+                r"C:\Windows\Fonts\malgun.ttf",
+                r"C:\Windows\Fonts\YuGothR.ttc",
+                r"C:\Windows\Fonts\segoeui.ttf",
+            ])?;
+            #[cfg(target_os = "linux")]
+            let bytes = load_system_font_candidates(&[
+                "NotoSansCJK-Regular.ttc",
+                "NotoSansSC-Regular.otf",
+                "DejaVuSans.ttf",
+            ])?;
+            Font::from_bytes(
+                bytes,
+                FontSettings {
+                    collection_index: 0,
+                    scale: 96.0,
+                    ..FontSettings::default()
+                },
+            )
+            .ok()
+        })
+        .as_ref()
+}
+
+/// Appends `text` to `layout`, switching to `fonts[1]` (system CJK/Unicode fallback) for any
+/// printable character missing from the primary font `fonts[0]` (#93).
+fn append_text_with_fallback(layout: &mut Layout, fonts: &[&Font], text: &str, px_size: f32) {
+    if fonts.len() < 2 {
+        layout.append(fonts, &TextStyle::new(text, px_size, 0));
+        return;
+    }
+    let primary = fonts[0];
+    let fallback = fonts[1];
+    let mut run_start = 0usize;
+    let mut run_font_idx = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        let want_idx = if ch.is_whitespace() || primary.lookup_glyph_index(ch) != 0 {
+            0
+        } else if fallback.lookup_glyph_index(ch) != 0 {
+            1
+        } else {
+            0
+        };
+        if byte_idx > run_start && want_idx != run_font_idx {
+            layout.append(
+                fonts,
+                &TextStyle::new(&text[run_start..byte_idx], px_size, run_font_idx),
+            );
+            run_start = byte_idx;
+        }
+        run_font_idx = want_idx;
+    }
+    if run_start < text.len() {
+        layout.append(
+            fonts,
+            &TextStyle::new(&text[run_start..], px_size, run_font_idx),
+        );
+    }
+}
+
 fn measure_unwrapped_text(font: &Font, cfg: &TextLayerConfig, text: &str) -> (f32, f32) {
     let px_size = (cfg.point_size * WE_TEXT_PX_PER_PT).clamp(6.0, 1024.0);
     let settings = LayoutSettings {
@@ -787,10 +911,13 @@ fn measure_unwrapped_text(font: &Font, cfg: &TextLayerConfig, text: &str) -> (f3
         wrap_style: WrapStyle::Word,
         wrap_hard_breaks: true,
     };
-    let fonts = [font];
+    let fonts_storage: Vec<&Font> = match cjk_fallback_font() {
+        Some(fb) => vec![font, fb],
+        None => vec![font],
+    };
     let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
     layout.reset(&settings);
-    layout.append(&fonts, &TextStyle::new(text, px_size, 0));
+    append_text_with_fallback(&mut layout, &fonts_storage, text, px_size);
     let mut max_x = 0.0f32;
     let mut max_y = layout.height();
     for g in layout.glyphs() {
@@ -807,6 +934,18 @@ pub fn rasterize_text_rgba(
     text: &str,
     width: u32,
     height: u32,
+    out_rgba: &mut [u8],
+) {
+    rasterize_text_rgba_tinted(font, cfg, text, width, height, [255, 255, 255], out_rgba);
+}
+
+fn rasterize_text_rgba_tinted(
+    font: &Font,
+    cfg: &TextLayerConfig,
+    text: &str,
+    width: u32,
+    height: u32,
+    glyph_rgb: [u8; 3],
     out_rgba: &mut [u8],
 ) {
     let w = width as usize;
@@ -863,10 +1002,13 @@ pub fn rasterize_text_rgba(
         wrap_hard_breaks: true,
     };
 
-    let fonts = [font];
+    let fonts: Vec<&Font> = match cjk_fallback_font() {
+        Some(fb) => vec![font, fb],
+        None => vec![font],
+    };
     let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
     layout.reset(&settings);
-    layout.append(&fonts, &TextStyle::new(text, px_size, 0));
+    append_text_with_fallback(&mut layout, &fonts, text, px_size);
 
     // Enforce `limitrows` / `maxrows` (and optional `"..."` ellipsis) on wrapped visual lines.
     if let Some(max_r) = cfg.max_rows
@@ -889,14 +1031,15 @@ pub fn rasterize_text_rgba(
             trimmed.push_str("...");
         }
         layout.reset(&settings);
-        layout.append(&fonts, &TextStyle::new(&trimmed, px_size, 0));
+        append_text_with_fallback(&mut layout, &fonts, &trimmed, px_size);
     }
 
     for glyph in layout.glyphs() {
         if glyph.width == 0 || glyph.height == 0 {
             continue;
         }
-        let (metrics, bitmap) = font.rasterize_indexed(glyph.key.glyph_index, glyph.key.px);
+        let raster_font = fonts.get(glyph.font_index).copied().unwrap_or(font);
+        let (metrics, bitmap) = raster_font.rasterize_indexed(glyph.key.glyph_index, glyph.key.px);
         let gx = glyph.x.round() as i32;
         let gy = glyph.y.round() as i32;
 
@@ -923,16 +1066,19 @@ pub fn rasterize_text_rgba(
                 if cfg.opaque_background {
                     let a = f32::from(cov_gamma) / 255.0;
                     let inv = 1.0 - a;
-                    out_rgba[dst_idx] = (255.0 * a + f32::from(out_rgba[dst_idx]) * inv) as u8;
-                    out_rgba[dst_idx + 1] =
-                        (255.0 * a + f32::from(out_rgba[dst_idx + 1]) * inv) as u8;
-                    out_rgba[dst_idx + 2] =
-                        (255.0 * a + f32::from(out_rgba[dst_idx + 2]) * inv) as u8;
+                    out_rgba[dst_idx] =
+                        (f32::from(glyph_rgb[0]) * a + f32::from(out_rgba[dst_idx]) * inv) as u8;
+                    out_rgba[dst_idx + 1] = (f32::from(glyph_rgb[1]) * a
+                        + f32::from(out_rgba[dst_idx + 1]) * inv)
+                        as u8;
+                    out_rgba[dst_idx + 2] = (f32::from(glyph_rgb[2]) * a
+                        + f32::from(out_rgba[dst_idx + 2]) * inv)
+                        as u8;
                     out_rgba[dst_idx + 3] = 255;
                 } else {
-                    out_rgba[dst_idx] = 255;
-                    out_rgba[dst_idx + 1] = 255;
-                    out_rgba[dst_idx + 2] = 255;
+                    out_rgba[dst_idx] = glyph_rgb[0];
+                    out_rgba[dst_idx + 1] = glyph_rgb[1];
+                    out_rgba[dst_idx + 2] = glyph_rgb[2];
                     out_rgba[dst_idx + 3] = out_rgba[dst_idx + 3].max(cov_gamma);
                 }
             }
@@ -1044,4 +1190,45 @@ fn system_font_lookup_accepts_windows_style_virtual_path() {
     let bytes = read_system_font(&[&dir], r"fonts\Custom Font.ttf");
     let _ = std::fs::remove_dir_all(dir);
     assert_eq!(bytes, Some(b"requested".to_vec()));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cjk_date_text_rasterizes_glyphs_via_system_fallback_even_with_latin_primary_font() {
+    let Some(latin_bytes) = load_system_font_candidates(&[
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ]) else {
+        return;
+    };
+    let font = Font::from_bytes(latin_bytes, FontSettings::default()).expect("latin font");
+    // Only assert CJK fallback pixels when a CJK system font is installed on the host.
+    if cjk_fallback_font().is_none() {
+        return;
+    }
+    let cfg = TextLayerConfig {
+        initial_text: String::new(),
+        box_size: [512.0, 128.0],
+        padding: 0.0,
+        point_size: 16.0,
+        align_h: TextAlignH::Left,
+        align_v: TextAlignV::Top,
+        max_width: None,
+        max_rows: None,
+        use_ellipsis: false,
+        opaque_background: false,
+        bg_color: [0.0; 3],
+    };
+    let mut rgba = vec![0u8; 512 * 128 * 4];
+    rasterize_text_rgba(&font, &cfg, "2026年12月22日 星期二", 512, 128, &mut rgba);
+    let non_zero_alpha = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[3] > 20)
+        .count();
+    assert!(
+        non_zero_alpha > 200,
+        "expected CJK fallback glyphs to paint visible pixels, got {non_zero_alpha}"
+    );
 }

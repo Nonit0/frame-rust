@@ -377,3 +377,10 @@ cargo build --release -p frame-tools -p frame-ui
 - [ ] **Systemic Fixes Verification (`3293156956` & `884307090`)**:
   - `3293156956` (*Moonlight*): confirm radial cyan light shafts stream softly from the moon (`Light shafts - radial`, `"shape": "quad"`), with zero giant squares even if tested with WE `assets/` disabled.
   - `884307090` (*Perfect Wallpaper*): confirm background image, clock, and sakura WebGL petals render cleanly on first load (no `file:///null` / broken slideshow) and Task Manager shows low WebView2 + `dwm.exe` GPU% (throttled to your configured FPS and dropping to ~0% when paused).
+
+## Web wallpaper clicks (#111, #112)
+
+- [ ] Koi pond or any canvas wallpaper: clicking open water reacts.
+- [ ] A wallpaper with its own settings button: the button opens the panel, its buttons and checkboxes work, its sliders drag.
+- [ ] Clicking next to a button does not press it.
+- [ ] Dragging a selection box around desktop icons still works over an interactive wallpaper.

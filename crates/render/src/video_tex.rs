@@ -1269,6 +1269,8 @@ fn run_decode_worker(
 
     let mut first_frame = DecodedFrame::Empty;
     let _ = stream.decode_at_or_after(0.0, 12, &mut first_frame);
+    // The renderer builds its target and blitter for this format.
+    let pix_fmt = stream.pix_fmt;
     let _ = init_tx.send(Ok((
         stream.width,
         stream.height,
@@ -1318,10 +1320,22 @@ fn run_decode_worker(
         if decoder.is_none() {
             decoder = MfStream::open(&source)
                 .inspect_err(|e| tracing::warn!("reopening a video texture failed: {e}"))
-                .ok();
+                .ok()
+                // Another format does not fit the target; the last frame stays instead.
+                .filter(|reopened| reopened.pix_fmt == pix_fmt);
         }
         let Some(stream) = decoder.as_mut() else {
             next_target_wake = target_time + 1.0;
+            // Answer a pending seek, or the loop would retry without waiting.
+            if let Some(seq) = pending_sync {
+                last_handled_sync = seq;
+                shared
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .completed_sync_seq = seq;
+                shared.1.notify_all();
+            }
             continue;
         };
 

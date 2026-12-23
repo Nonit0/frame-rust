@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::project::{WallpaperProject, WallpaperType};
 #[cfg(not(target_os = "linux"))]
@@ -484,10 +484,23 @@ fn try_add_wallpaper_dir(
     }
 }
 
+/// Whether `path` names something inside the folder it is joined to, judged from the text
+/// alone so that no filesystem call is ever made for a UNC or absolute path.
+fn is_inside_relative(path: &str) -> bool {
+    // `Path` on Linux does not recognize Windows drive prefixes or leading backslashes.
+    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    !path.is_empty()
+        && !drive
+        && !path.starts_with('\\')
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
 fn resolve_preview_path(dir: &Path, explicit_preview: Option<&str>) -> Option<PathBuf> {
     if let Some(rel) = explicit_preview {
         let trimmed = rel.trim();
-        if !trimmed.is_empty() && !trimmed.contains("..") {
+        if is_inside_relative(trimmed) {
             let candidate = dir.join(trimmed);
             if candidate.is_file() {
                 return Some(candidate);
@@ -668,6 +681,37 @@ mod tests {
         assert!(res.find_by_id_or_title("Nested Scene").is_some());
         assert!(res.find_by_id_or_title("preview").is_none());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_paths_must_be_relative_to_the_wallpaper_folder() {
+        for bad in [
+            "",
+            "/etc/a.jpg",
+            "../a.jpg",
+            "sub/../../a.jpg",
+            r"\\server\share\x.jpg",
+            "//server/share/x.jpg",
+            r"C:\x.jpg",
+            "c:x.jpg",
+            r"\x.jpg",
+        ] {
+            assert!(!is_inside_relative(bad), "{bad}");
+        }
+        for good in ["preview.jpg", "./preview.jpg", "art/a..b.png"] {
+            assert!(is_inside_relative(good), "{good}");
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("frame_rust_preview_escape_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("wallpaper");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(root.join("outside.jpg"), b"x").unwrap();
+        for bad in [root.join("outside.jpg"), PathBuf::from("../outside.jpg")] {
+            assert_eq!(resolve_preview_path(&dir, bad.to_str()), None);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

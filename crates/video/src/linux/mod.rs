@@ -156,6 +156,10 @@ where
         }
     }
     handle.set_option_string("hwdec", hwdec_for(config.backend))?;
+    if let Some(vf) = crate::player::mpv_flip_vf(config.flip_x, config.flip_y) {
+        let _ = handle.set_option_string("hwdec", "auto-copy");
+        let _ = handle.set_option_string("vf", vf);
+    }
     handle.set_option_string("loop-file", if config.loop_file { "inf" } else { "no" })?;
     handle.set_option_string("mute", if config.muted { "yes" } else { "no" })?;
     let scale = config.scale_mode.mpv_properties();

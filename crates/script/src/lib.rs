@@ -67,10 +67,13 @@ pub enum ScriptValue {
     Vec3([f32; 3]),
 }
 
+/// Separates a layer's name from the number that tells it apart from others with the same name.
+pub const LAYER_KEY_SEPARATOR: char = '\u{1}';
+
 /// Layer metadata exposed to SceneScript via `thisLayer`.
 #[derive(Debug, Clone)]
 pub struct ScriptLayerInfo {
-    /// Layer display name (`thisLayer.name`).
+    /// Unique layer name. Scripts see the part before [`LAYER_KEY_SEPARATOR`] (`thisLayer.name`).
     pub name: String,
     /// Layer origin (`thisLayer.origin`).
     pub origin: [f32; 3],
@@ -88,6 +91,8 @@ pub struct ScriptLayerInfo {
     pub text: String,
     /// Optional explicit spritesheet frame set via `thisLayer.getTextureAnimation().setFrame(idx)`.
     pub tex_frame: Option<usize>,
+    /// Point of the layer that sits on its origin (`thisLayer.alignment`, e.g. `"bottom"`).
+    pub alignment: Option<String>,
 }
 
 impl Default for ScriptLayerInfo {
@@ -102,6 +107,7 @@ impl Default for ScriptLayerInfo {
             color: [1.0; 3],
             text: String::new(),
             tex_frame: None,
+            alignment: None,
         }
     }
 }
@@ -291,6 +297,15 @@ impl SceneScriptEngine {
         });
     }
 
+    /// Tells scripts the scene's draw order, which `thisScene.getLayerIndex` and `sortLayer` use.
+    pub fn set_layer_order<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        let names = JsonValue::from_iter(names).to_string();
+        let _ = self.with_timeout(|ctx| {
+            ctx.eval::<(), _>(format!("globalThis.__weLayerOrder = {names};"))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
+        });
+    }
+
     /// Dispatches a primary mouse-button press (`cursorDown`) to the scripts of the layers under
     /// the cursor.
     pub fn dispatch_cursor_down(&mut self, world_pos: [f32; 3], hits: &CursorHits) {
@@ -393,6 +408,10 @@ impl SceneScriptEngine {
                         .get("texFrame")
                         .and_then(JsonValue::as_u64)
                         .map(|n| n as usize),
+                    alignment: item
+                        .get("alignment")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string),
                 },
             );
         }
@@ -945,6 +964,7 @@ fn layer_info_to_json(info: &ScriptLayerInfo) -> String {
         "visible": info.visible,
         "color": info.color,
         "text": info.text,
+        "alignment": info.alignment,
     })
     .to_string()
 }
@@ -1348,6 +1368,69 @@ export function update() {
     }
 
     #[test]
+    fn a_layer_finds_its_own_place_among_layers_of_the_same_name() {
+        let mut engine = SceneScriptEngine::new((100, 100), &BTreeMap::new()).expect("engine");
+        let second = format!("Spiral{LAYER_KEY_SEPARATOR}2");
+        engine.set_layer_order(["Spiral", "Bars", second.as_str()].into_iter());
+        let info = ScriptLayerInfo {
+            name: second.clone(),
+            ..Default::default()
+        };
+        let source = "
+            export function init() {
+                thisLayer.text = thisScene.getLayerIndex(thisLayer) + ' '
+                    + thisScene.getLayerIndex('Spiral');
+            }
+            export function update(value) { return value; }";
+        engine
+            .compile_property(
+                "Spiral.visible",
+                source,
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Bool(true),
+                &info,
+            )
+            .expect("script compiles");
+        assert_eq!(engine.take_layer_mutations()[&second].text, "2 0");
+    }
+
+    #[test]
+    fn a_script_changes_its_own_layer_when_another_has_the_same_name() {
+        let mut engine = SceneScriptEngine::new((100, 100), &BTreeMap::new()).expect("engine");
+        let hidden = ScriptLayerInfo {
+            name: "Spiral".to_string(),
+            visible: false,
+            ..Default::default()
+        };
+        let shown = ScriptLayerInfo {
+            name: format!("Spiral{LAYER_KEY_SEPARATOR}10"),
+            ..Default::default()
+        };
+        engine.register_layer_snapshot(&hidden);
+        engine.register_layer_snapshot(&shown);
+        let source = "
+            export function init() {
+                thisLayer.text = thisLayer.name + thisScene.getLayerIndex('Spiral');
+            }
+            export function update(value) { return value; }";
+        engine
+            .compile_property(
+                "Spiral.angles",
+                source,
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Bool(true),
+                &shown,
+            )
+            .expect("script compiles");
+        let changes = engine.take_layer_mutations();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[&shown.name].text, "Spiral0");
+        assert!(changes[&shown.name].visible);
+    }
+
+    #[test]
     fn interactive_cursor_down_and_cross_layer_mutations_work() {
         let controller_script = r#"
 'use strict';
@@ -1541,6 +1624,42 @@ export function update() {
     }
 
     #[test]
+    fn scripts_place_the_layers_they_create_next_to_their_own() {
+        let mut engine = SceneScriptEngine::new((100, 100), &BTreeMap::new()).expect("engine");
+        // Two layers share a name, and one has none.
+        engine.set_layer_order(["Spiral", "", "Spiral", "Bars"].into_iter());
+        let info = ScriptLayerInfo {
+            name: "Bars".to_string(),
+            ..Default::default()
+        };
+        let source = "
+            export function init() {
+                const bar = thisScene.createLayer('models/bar.json');
+                bar.alignment = 'bottom';
+                thisScene.sortLayer(bar, thisScene.getLayerIndex(thisLayer));
+            }
+            export function update(value) { return value; }";
+        engine
+            .compile_property(
+                "Bars.visible",
+                source,
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Bool(true),
+                &info,
+            )
+            .expect("script compiles");
+        let ops = engine.take_scene_ops().layer_ops;
+        assert!(
+            matches!(&ops[..], [ScriptLayerOp::Create { asset, .. }, ScriptLayerOp::Sort { index: 3, .. }] if asset == "models/bar.json"),
+            "{ops:?}"
+        );
+        let changes = engine.take_layer_mutations();
+        let bar = changes.values().next().expect("the new layer changed");
+        assert_eq!(bar.alignment.as_deref(), Some("bottom"));
+    }
+
+    #[test]
     fn texture_animation_set_frame_reports_tex_frame_mutation() {
         let script = r#"
 'use strict';
@@ -1674,5 +1793,38 @@ export function update(value) {
         engine.begin_frame(0.6, 1.2, &audio, [0.0; 3]);
         let muts2 = engine.take_layer_mutations();
         assert_eq!(muts2["firework"].tex_frame, Some(3));
+    }
+
+    #[test]
+    fn locale_date_time_formatting_and_intl_datetimeformat_work_in_scenescript() {
+        let props = BTreeMap::new();
+        let mut engine = SceneScriptEngine::new((1920, 1080), &props).expect("engine");
+        let script = r#"
+export function update() {
+    const d = new Date(2026, 11, 22, 14, 5, 9);
+    const enDate = d.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+    const zhDate = d.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+    const time24 = d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+    const time12 = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+    const intlJa = new Intl.DateTimeFormat('ja-JP', { year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short' }).format(d);
+    return [enDate, zhDate, time24, time12, intlJa].join(' | ');
+}
+"#;
+        let info = ScriptLayerInfo::default();
+        let (handle, _) = engine
+            .compile_property(
+                "DateClock.text",
+                script,
+                None,
+                &props,
+                &ScriptValue::String(String::new()),
+                &info,
+            )
+            .expect("compile locale date script");
+        let out = engine.update_string(handle, "");
+        assert_eq!(
+            out,
+            "Tuesday, December 22, 2026 | 2026年十二月22日 星期二 | 14:05 | 2:05 PM | 2026/12/22 火"
+        );
     }
 }

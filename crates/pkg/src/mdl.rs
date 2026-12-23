@@ -80,6 +80,8 @@ pub struct MdlSubmesh {
     pub vertices: Vec<MdlVertex>,
     /// Triangle list `u16` indices.
     pub indices: Vec<u16>,
+    /// `(vertex index, slot in the morph targets)` of the vertices that morph targets move.
+    pub morph_slots: Vec<(u32, u32)>,
 }
 
 impl MdlSubmesh {
@@ -172,6 +174,37 @@ pub struct MdlAnimation {
     /// Optional per-bone alpha/visibility keyframe tracks (`MDLA0006` `has_alpha != 0`),
     /// indexed by bone index (`1.0` = fully opaque, `0.0` = hidden).
     pub bone_alpha_tracks: Vec<Vec<f32>>,
+    /// Morph target weights over the clip (`MDLA0006` `has_morph != 0`).
+    pub morph_tracks: Vec<MdlMorphTrack>,
+}
+
+/// Weight of one morph target at every frame of a clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdlMorphTrack {
+    /// [`MdlMorphs::hash`] of the target set.
+    pub hash: u32,
+    /// Index into [`MdlMorphs::targets`].
+    pub target: u16,
+    /// One weight per frame (`frame_count + 1`).
+    pub weights: Vec<f32>,
+}
+
+/// Shape a puppet mesh can blend into, such as closed eyelids.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdlMorphTarget {
+    /// Display name.
+    pub name: String,
+    /// Offset in model units, indexed by the slot in [`MdlSubmesh::morph_slots`].
+    pub offsets: Vec<[f32; 3]>,
+}
+
+/// Morph targets of a puppet mesh (`MDMP####`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdlMorphs {
+    /// Identifier the clips use to refer to this set.
+    pub hash: u32,
+    /// Shapes in the order [`MdlMorphTrack::target`] indexes.
+    pub targets: Vec<MdlMorphTarget>,
 }
 
 /// Named bone attachment point from an `MDAT####` section.
@@ -203,6 +236,8 @@ pub struct MdlFile {
     pub attachments: Vec<MdlAttachment>,
     /// Optional animation clips (`MDLA`).
     pub animations: Vec<MdlAnimation>,
+    /// Optional morph targets (`MDMP`).
+    pub morphs: Option<MdlMorphs>,
 }
 
 impl MdlFile {
@@ -239,7 +274,7 @@ impl MdlFile {
         }
 
         let mut submeshes = Vec::with_capacity(submesh_count as usize);
-        for _ in 0..submesh_count {
+        for submesh_index in 0..submesh_count {
             let material_path = r.read_nul_string(MAX_PATH_LEN, "MDLV submesh material_path")?;
             for _ in 1..material_count {
                 let _alt_material =
@@ -264,7 +299,14 @@ impl MdlFile {
                 let vertex_flags = r.read_u32("MDLV vertex_flags")?;
                 (aabb_min, aabb_max, vertex_flags)
             } else {
-                // Legacy MDLV0004 / MDLV0014 omits per-submesh AABB and vertex_flags.
+                // MDLV0016 repeats the vertex flags here; MDLV0004 to MDLV0014 go straight to the
+                // byte length, which is far smaller than any flags value.
+                let repeats_flags = r
+                    .peek_slice(4)
+                    .is_some_and(|next| next == model_flags.to_le_bytes());
+                if repeats_flags {
+                    let _vertex_flags = r.read_u32("MDLV0016 vertex_flags")?;
+                }
                 ([0.0; 3], [0.0; 3], model_flags)
             };
             let unknown_bits = vertex_flags & !KNOWN_VERTEX_FLAGS;
@@ -301,6 +343,7 @@ impl MdlFile {
             }
             let vbytes = r.read_exact(vertex_bytes_len, "MDLV vertex_data")?;
             let vertices = unpack_vertices(vbytes, vertex_flags, stride)?;
+            let morph_slots = unpack_morph_slots(vbytes, vertex_flags, stride);
 
             let index_bytes_len = r.read_u32("MDLV index_bytes_len")? as usize;
             if index_bytes_len > MAX_INDEX_BYTES || !index_bytes_len.is_multiple_of(2) {
@@ -314,9 +357,9 @@ impl MdlFile {
                 indices.push(u16::from_le_bytes(*chunk));
             }
 
-            // MDLV0023 appends a 6-byte trailer after every submesh.
-            if mdlv_version >= 23 && r.remaining() >= 6 {
-                let _trailer = r.read_exact(6, "MDLV0023 submesh trailer")?;
+            // The sections that follow the last submesh are found by their tags.
+            if submesh_index + 1 < submesh_count {
+                skip_submesh_trailer(&mut r, mdlv_version)?;
             }
 
             submeshes.push(MdlSubmesh {
@@ -327,12 +370,14 @@ impl MdlFile {
                 vertex_flags,
                 vertices,
                 indices,
+                morph_slots,
             });
         }
 
         let mut skeleton = None;
         let mut attachments = Vec::new();
         let mut animations = Vec::new();
+        let mut morphs = None;
 
         // Parse optional trailing tagged sections (`MDLS####`, `MDAT####`, `MDLA####`).
         // `MDLV0023` puppets with blend-shape / morph targets store a variable-length morph table
@@ -346,7 +391,10 @@ impl MdlFile {
             } else if peek == b"MDAT" {
                 attachments = parse_mdat_section(&mut r)?;
             } else if peek == b"MDLA" {
-                animations = parse_mdla_section(&mut r).unwrap_or_default();
+                // A clip that cannot be read must not cost the ones before it.
+                let _ = parse_mdla_section(&mut r, &mut animations);
+            } else if peek == b"MDMP" {
+                morphs = parse_mdmp_section(&mut r).ok();
             } else if let Some(rel) = find_next_mdl_section(&bytes[r.position()..]) {
                 let target = r.position() + rel;
                 r.seek(target, "skip MDLV morph/trailer to next MDL section")?;
@@ -362,6 +410,7 @@ impl MdlFile {
             skeleton,
             attachments,
             animations,
+            morphs,
         })
     }
 
@@ -402,7 +451,9 @@ fn find_next_mdl_section(tail: &[u8]) -> Option<usize> {
     }
     for i in 0..=(tail.len() - 9) {
         let s = &tail[i..i + 9];
-        if (s.starts_with(b"MDLS") || s.starts_with(b"MDAT") || s.starts_with(b"MDLA"))
+        if [b"MDLS", b"MDAT", b"MDLA", b"MDMP"]
+            .iter()
+            .any(|tag| s.starts_with(*tag))
             && s[4..8].iter().all(u8::is_ascii_digit)
             && s[8] == 0
         {
@@ -439,6 +490,42 @@ const fn vertex_stride_for_flags(flags: u32) -> usize {
         stride += 16;
     }
     stride
+}
+
+/// Skips what `MDLV0021` and newer store between two submeshes: an optional second position per
+/// vertex and an optional list of the parts the mesh is made of.
+fn skip_submesh_trailer(r: &mut BinReader<'_>, mdlv_version: u32) -> Result<()> {
+    if mdlv_version < 21 {
+        return Ok(());
+    }
+    if r.read_u8("MDLV has_second_positions")? != 0 {
+        let _unk = r.read_u32("MDLV second_positions unk")?;
+        let byte_len = r.read_u32("MDLV second_positions byte_len")? as usize;
+        let _positions = r.read_exact(byte_len, "MDLV second_positions")?;
+    }
+    if r.read_u8("MDLV has_parts")? != 0 {
+        let byte_len = r.read_u32("MDLV parts byte_len")? as usize;
+        let _parts = r.read_exact(byte_len, "MDLV parts")?;
+    }
+    if mdlv_version >= 23 {
+        let _reserved = r.read_exact(4, "MDLV0023 submesh trailer")?;
+    }
+    Ok(())
+}
+
+/// Vertices whose 4th position component names an entry of the morph targets (counted from 1).
+fn unpack_morph_slots(vbytes: &[u8], flags: u32, stride: usize) -> Vec<(u32, u32)> {
+    if flags & MDL_VFLAG_POSITION4 == 0 {
+        return Vec::new();
+    }
+    vbytes
+        .chunks_exact(stride)
+        .enumerate()
+        .filter_map(|(i, v)| {
+            let slot = f32::from_le_bytes([v[12], v[13], v[14], v[15]]);
+            (slot >= 1.0 && slot.fract() == 0.0).then(|| (i as u32, slot as u32 - 1))
+        })
+        .collect()
 }
 
 fn unpack_vertices(vbytes: &[u8], flags: u32, stride: usize) -> Result<Vec<MdlVertex>> {
@@ -627,7 +714,7 @@ fn parse_mdat_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAttachment>> {
     Ok(attachments)
 }
 
-fn parse_mdla_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAnimation>> {
+fn parse_mdla_section(r: &mut BinReader<'_>, animations: &mut Vec<MdlAnimation>) -> Result<()> {
     let magic = r.read_nul_string(MAX_MAGIC_LEN, "MDLA magic")?;
     let mdla_version = parse_mdl_magic_version(&magic, "MDLA")?;
     let section_end = r.read_u32("MDLA section_end_offset")? as usize;
@@ -638,7 +725,7 @@ fn parse_mdla_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAnimation>> {
         });
     }
 
-    let mut animations = Vec::with_capacity(anim_count as usize);
+    animations.reserve(anim_count as usize);
     for _ in 0..anim_count {
         let id = r.read_u32("MDLA anim id")?;
         let _unk0 = r.read_u32("MDLA anim unk0")?;
@@ -720,10 +807,12 @@ fn parse_mdla_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAnimation>> {
         }
 
         let mut bone_alpha_tracks = Vec::new();
+        let mut morph_tracks = Vec::new();
         if mdla_version >= 6 {
             // `MDLA0006` clip tail:
             // 1. `has_alpha: u8` -> if non-zero, `bone_track_count` scalar f32 tracks `(unk, len, bytes)`
-            // 2. `has_morph: u8` -> if non-zero, `morph_count: u32` + morph tracks `(hash, unk, len, bytes)`
+            // 2. `has_morph: u8` -> if non-zero, `morph_count: u32` + `(hash, target_count: u16)` with
+            //    `target_count` tracks `(target: u16, len, bytes)`
             // 3. 24-byte reserved header + `has_extra_bone_block: u8` -> optional `bone_track_count` scalar tracks
             // 4. 4 trailing bytes.
             if section_end > r.position() {
@@ -761,17 +850,31 @@ fn parse_mdla_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAnimation>> {
                         });
                     }
                     for _ in 0..morph_count {
-                        let _hash = r.read_u32("MDLA0006 morph hash")?;
-                        let _munk = r.read_u32("MDLA0006 morph unk")?;
-                        let byte_len = r.read_u32("MDLA0006 morph byte_len")? as usize;
-                        if byte_len > MAX_TRACK_BYTES {
-                            return Err(PkgError::OutOfBounds {
-                                context: format!(
-                                    "MDLA0006 anim `{name}` morph byte_len {byte_len} exceeds cap"
-                                ),
+                        let hash = r.read_u32("MDLA0006 morph hash")?;
+                        // One weight track per morph target the clip moves.
+                        let target_count = r.read_u16("MDLA0006 morph target_count")?;
+                        for _ in 0..target_count {
+                            let target = r.read_u16("MDLA0006 morph target")?;
+                            let byte_len = r.read_u32("MDLA0006 morph byte_len")? as usize;
+                            if byte_len > MAX_TRACK_BYTES {
+                                return Err(PkgError::OutOfBounds {
+                                    context: format!(
+                                        "MDLA0006 anim `{name}` morph byte_len {byte_len} exceeds cap"
+                                    ),
+                                });
+                            }
+                            let raw = r.read_exact(byte_len, "MDLA0006 morph values")?;
+                            morph_tracks.push(MdlMorphTrack {
+                                hash,
+                                target,
+                                weights: raw
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|v| f32::from_le_bytes(*v))
+                                    .collect(),
                             });
                         }
-                        let _raw = r.read_exact(byte_len, "MDLA0006 morph values")?;
                     }
                 }
             }
@@ -796,9 +899,17 @@ fn parse_mdla_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAnimation>> {
             if section_end >= r.position() + 4 {
                 let _tail = r.read_u32("MDLA0006 clip tail")?;
             }
-        } else if mdla_version == 5 && section_end >= r.position() + 30 {
-            // `MDLA0005` stores a 30-byte trailer at the end of every animation clip.
-            let _clip_trailer = r.read_exact(30, "MDLA0005 clip trailer")?;
+        } else {
+            // Older versions end every animation clip with a trailer of fixed size.
+            let trailer = match mdla_version {
+                3 => 5,
+                4 => 6,
+                5 => 30,
+                _ => 0,
+            };
+            if section_end >= r.position() + trailer {
+                let _clip_trailer = r.read_exact(trailer, "MDLA clip trailer")?;
+            }
         }
 
         animations.push(MdlAnimation {
@@ -810,6 +921,7 @@ fn parse_mdla_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAnimation>> {
             bone_tracks,
             extra_tracks,
             bone_alpha_tracks,
+            morph_tracks,
         });
     }
 
@@ -817,7 +929,42 @@ fn parse_mdla_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAnimation>> {
         r.seek(section_end, "MDLA section_end_offset")?;
     }
 
-    Ok(animations)
+    Ok(())
+}
+
+/// Parses an `MDMP####` section: `end: u32`, `target_count: u16`, `hash: u32` and `scale: u32`,
+/// then per target `id: u32`, an unknown `u32`, the name, and two length-prefixed `i16` arrays:
+/// `xyz` offsets as fractions of `scale` model units, and one opacity per vertex.
+fn parse_mdmp_section(r: &mut BinReader<'_>) -> Result<MdlMorphs> {
+    let _tag = r.read_exact(9, "MDMP tag")?;
+    let _section_end = r.read_u32("MDMP section_end")?;
+    let target_count = r.read_u16("MDMP target_count")?;
+    let hash = r.read_u32("MDMP hash")?;
+    let scale = r.read_u32("MDMP scale")? as f32 / f32::from(i16::MAX);
+
+    let mut targets = Vec::new();
+    for _ in 0..target_count {
+        let _id = r.read_u32("MDMP target id")?;
+        let _unk = r.read_u32("MDMP target unk")?;
+        let name = r.read_nul_string(1024, "MDMP target name")?;
+        let byte_len = r.read_u32("MDMP offsets byte_len")? as usize;
+        if byte_len > MAX_TRACK_BYTES || !byte_len.is_multiple_of(6) {
+            return Err(PkgError::OutOfBounds {
+                context: format!("MDMP target `{name}` offsets byte_len {byte_len} invalid"),
+            });
+        }
+        let offsets = r
+            .read_exact(byte_len, "MDMP offsets")?
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .map(|v| [0, 2, 4].map(|at| f32::from(i16::from_le_bytes([v[at], v[at + 1]])) * scale))
+            .collect();
+        let opacity_len = r.read_u32("MDMP opacity byte_len")? as usize;
+        let _opacity = r.read_exact(opacity_len, "MDMP opacity")?;
+        targets.push(MdlMorphTarget { name, offsets });
+    }
+    Ok(MdlMorphs { hash, targets })
 }
 
 /// Input descriptor for [`build_synthetic_puppet_mdl`] animation clips.
@@ -1325,7 +1472,8 @@ mod tests {
             if has_morph != 0 {
                 out.extend_from_slice(&1u32.to_le_bytes()); // morph_count = 1
                 out.extend_from_slice(&0x1234_5678u32.to_le_bytes()); // hash
-                out.extend_from_slice(&0u32.to_le_bytes()); // unk
+                out.extend_from_slice(&1u16.to_le_bytes()); // target_count = 1
+                out.extend_from_slice(&0u16.to_le_bytes()); // target
                 out.extend_from_slice(&8u32.to_le_bytes()); // len
                 out.extend_from_slice(&[0u8; 8]);
             }
@@ -1413,5 +1561,189 @@ mod tests {
         assert_eq!(parsed.attachments[1].name, "head");
         assert!((parsed.attachments[1].local_matrix[12] - (-32.5)).abs() < 1e-5);
         assert!((parsed.attachments[1].local_matrix[13] - 116.4).abs() < 1e-5);
+    }
+
+    /// Rewrites the synthetic MDLV0019 puppet as an older version.
+    fn as_older_version(bytes: &[u8], repeats_flags: bool, mdla: u8, trailer: usize) -> Vec<u8> {
+        let mesh = bytes.iter().skip(21).position(|b| *b == 0).expect("path") + 21 + 1 + 4;
+        let mut out = bytes[..mesh].to_vec();
+        out[4..8].copy_from_slice(if repeats_flags { b"0016" } else { b"0014" });
+        // The bounding box and, before MDLV0016, the vertex flags are missing.
+        out.extend_from_slice(&bytes[if repeats_flags { mesh + 24 } else { mesh + 28 }..]);
+        let shift = bytes.len() - out.len();
+        for tag in [b"MDLS", b"MDLA"] {
+            let at = out.windows(4).position(|w| w == tag).expect("section");
+            let end = u32::from_le_bytes(out[at + 9..at + 13].try_into().expect("end"));
+            out[at + 9..at + 13].copy_from_slice(&(end - shift as u32).to_le_bytes());
+        }
+        let at = out
+            .windows(4)
+            .position(|w| w == b"MDLA")
+            .expect("animations");
+        out[at + 7] = b'0' + mdla;
+        // Only used with two equal clips: replace each 30-byte trailer.
+        let end = u32::from_le_bytes(out[at + 9..at + 13].try_into().expect("end")) as usize;
+        let clip = (end - at - 17) / 2;
+        for start in [at + 17 + clip, at + 17] {
+            out.drain(start + clip - 30 + trailer..start + clip);
+        }
+        let new_end = (end - 2 * (30 - trailer)) as u32;
+        out[at + 9..at + 13].copy_from_slice(&new_end.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn reads_older_puppets_with_all_their_animations() {
+        let vertex = MdlVertex {
+            position: [1.0, 2.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            tex_coord: [0.25, 0.75],
+            tex_coord_extra: [0.0, 0.0],
+            blend_indices: [0; 4],
+            blend_weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let identity = translation_mat4(0.0, 0.0, 0.0);
+        let clip = |id| SyntheticMdlAnimation {
+            id,
+            name: "a",
+            mode: "loop",
+            fps: 30.0,
+            frame_count: 1,
+            bone_tracks: vec![vec![
+                MdlBoneKeyframe {
+                    position: [id as f32, 0.0, 0.0],
+                    rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                };
+                2
+            ]],
+        };
+        let bytes = build_synthetic_puppet_mdl(
+            "materials/a.json",
+            &[vertex; 3],
+            &[0, 1, 2],
+            &[(-1, identity, identity)],
+            &[clip(7), clip(9)],
+        );
+        for (repeats_flags, mdla, trailer) in [(true, 3, 5), (true, 4, 6), (false, 2, 0)] {
+            let old = as_older_version(&bytes, repeats_flags, mdla, trailer);
+            let mdl = MdlFile::from_bytes(&old).expect("older puppet");
+            assert_eq!(mdl.submeshes[0].vertices.len(), 3);
+            assert_eq!(mdl.submeshes[0].vertices[0].tex_coord, [0.25, 0.75]);
+            let ids: Vec<u32> = mdl.animations.iter().map(|a| a.id).collect();
+            assert_eq!(ids, [7, 9], "MDLA000{mdla}");
+        }
+    }
+
+    /// `MDLA0006` section with clips that carry these morph targets.
+    fn mdla6_section(clips: &[(u32, &[u16])], truncate: usize) -> Vec<u8> {
+        let mut out = b"MDLA0006\0".to_vec();
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(clips.len() as u32).to_le_bytes());
+        for (id, targets) in clips {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(b"clip\0loop\0");
+            out.extend_from_slice(&30.0f32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&[0; 12]); // unknown, no bone tracks, no extra tracks
+            out.extend_from_slice(&[0, 1]); // no alpha, morphs
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&0x4323_062au32.to_le_bytes());
+            out.extend_from_slice(&(targets.len() as u16).to_le_bytes());
+            for target in *targets {
+                out.extend_from_slice(&target.to_le_bytes());
+                out.extend_from_slice(&8u32.to_le_bytes());
+                out.extend_from_slice(&[0; 8]);
+            }
+            out.extend_from_slice(&[0; 29]);
+        }
+        let end = out.len() as u32;
+        out[9..13].copy_from_slice(&end.to_le_bytes());
+        out.truncate(out.len() - truncate);
+        out
+    }
+
+    #[test]
+    fn clips_with_several_morph_targets_keep_the_rest_in_step() {
+        let clips: [(u32, &[u16]); 3] = [(5, &[0]), (6, &[1, 2]), (7, &[0])];
+        let ids = |bytes: &[u8]| {
+            let mut animations = Vec::new();
+            let result = parse_mdla_section(&mut BinReader::new(bytes), &mut animations);
+            let ids: Vec<u32> = animations.iter().map(|a| a.id).collect();
+            (result.is_ok(), ids)
+        };
+        assert_eq!(ids(&mdla6_section(&clips, 0)), (true, vec![5, 6, 7]));
+        // A damaged last clip leaves the others usable.
+        assert_eq!(ids(&mdla6_section(&clips, 60)), (false, vec![5, 6]));
+    }
+
+    #[test]
+    fn reads_morph_targets_and_the_vertices_that_use_them() {
+        let mut out = b"MDMP0001\0".to_vec();
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x4323_062au32.to_le_bytes());
+        out.extend_from_slice(&127u32.to_le_bytes());
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(b"Blink\0");
+        out.extend_from_slice(&12u32.to_le_bytes());
+        for v in [0i16, 0, 0, i16::MAX, -i16::MAX, 0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&[0xff, 0x7f, 0xff, 0x7f]);
+        let mut reader = BinReader::new(&out);
+        let morphs = parse_mdmp_section(&mut reader).expect("parse MDMP");
+        assert_eq!(reader.remaining(), 0);
+        assert_eq!(morphs.hash, 0x4323_062a);
+        assert_eq!(morphs.targets[0].name, "Blink");
+        assert_eq!(morphs.targets[0].offsets, [[0.0; 3], [127.0, -127.0, 0.0]]);
+
+        // Entries are counted from 1; 0 marks a vertex that no target moves.
+        let vertices: Vec<u8> = [[5.0, 6.0, 0.0, 0.0], [7.0, 8.0, 0.0, 2.0f32]]
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(
+            unpack_morph_slots(&vertices, MDL_VFLAG_POSITION4, 16),
+            [(1, 1)]
+        );
+    }
+
+    #[test]
+    fn finds_the_submesh_after_second_positions_and_parts() {
+        let submesh = |out: &mut Vec<u8>, material: &str| {
+            out.extend_from_slice(material.as_bytes());
+            out.extend_from_slice(&[0; 1 + 4 + 24]); // end of the name, kind, bounds
+            out.extend_from_slice(&MDL_VFLAG_POSITION.to_le_bytes());
+            out.extend_from_slice(&12u32.to_le_bytes());
+            out.extend_from_slice(&[0; 12]);
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&[0; 2]);
+        };
+        let mut positions = vec![1u8, 1, 0, 0, 0, 12, 0, 0, 0];
+        positions.extend_from_slice(&[7; 12]);
+        let mut parts = vec![1u8, 16, 0, 0, 0];
+        parts.extend_from_slice(&[7; 16]);
+        for (version, trailer) in [
+            (19, Vec::new()),
+            (21, [positions.clone(), parts.clone()].concat()),
+            (21, [vec![0], parts.clone()].concat()),
+            (23, [positions, parts, vec![0; 4]].concat()),
+            (23, vec![0; 6]),
+        ] {
+            let mut out = format!("MDLV{version:04}\0").into_bytes();
+            out.extend_from_slice(&MDL_VFLAG_POSITION.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&2u32.to_le_bytes());
+            submesh(&mut out, "materials/base.json");
+            out.extend_from_slice(&trailer);
+            submesh(&mut out, "materials/channels.json");
+            let mdl = MdlFile::from_bytes(&out).expect("two submeshes");
+            assert_eq!(mdl.submeshes[1].material_path, "materials/channels.json");
+        }
     }
 }

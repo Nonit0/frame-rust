@@ -217,6 +217,7 @@ impl SceneAssetSource {
                 return Some(text);
             }
         }
+        let clean = normalize_virtual_path(&clean)?;
         if let Some(we_dir) = &self.we_assets_dir {
             let effects_root = we_dir.join("effects");
             if let Ok(entries) = fs::read_dir(&effects_root) {
@@ -305,6 +306,7 @@ impl SceneAssetSource {
         }
 
         // Also search `effects/<effect_name>/shaders/<base>.{vert,frag}` inside WE assets.
+        let base = normalize_virtual_path(base)?;
         if let Some(we_dir) = &self.we_assets_dir {
             let effects_root = we_dir.join("effects");
             if let Ok(entries) = fs::read_dir(&effects_root) {
@@ -368,7 +370,7 @@ impl SceneAssetSource {
 
     /// Returns whether `virtual_path` is servable from the `.pkg`, scene directory, or WE assets
     /// directory, mirroring [`Self::read_bytes`] without copying any payload.
-    fn has_bytes(&self, virtual_path: &str) -> bool {
+    pub(crate) fn has_bytes(&self, virtual_path: &str) -> bool {
         let Some(norm) = normalize_virtual_path(virtual_path) else {
             return false;
         };
@@ -428,7 +430,8 @@ fn texture_candidates(tex_ref: &str) -> Vec<String> {
 
 /// Resolve virtual WE asset filenames without changing the native scene or Steam root path.
 fn find_asset_file(root: &Path, relative: &str) -> Option<PathBuf> {
-    let exact = root.join(relative);
+    let normalized = normalize_virtual_path(relative)?;
+    let exact = root.join(&normalized);
     if exact.is_file() {
         return Some(exact);
     }
@@ -437,7 +440,6 @@ fn find_asset_file(root: &Path, relative: &str) -> Option<PathBuf> {
     {
         // WE assets were authored on case-insensitive Windows filesystems. Only inspect
         // the immediate directory when an exact component is missing; reject ambiguity.
-        let normalized = normalize_virtual_path(relative)?;
         let mut path = root.to_path_buf();
         for component in normalized.split('/') {
             let exact = path.join(component);
@@ -469,9 +471,9 @@ fn find_asset_file(root: &Path, relative: &str) -> Option<PathBuf> {
 /// `"file"` entry (e.g. `"file": "gifscene.json"` -> `gifscene.pkg`) rather than `scene.pkg`.
 fn find_scene_pkg_in_dir(scene_dir: &Path) -> Option<PathBuf> {
     if let Ok(proj) = frame_scene::WallpaperProject::load_from_dir(scene_dir) {
-        let trimmed = proj.file.trim();
-        if !trimmed.is_empty() {
-            let p = Path::new(trimmed);
+        // A name outside the wallpaper's folder counts as not found.
+        if let Some(name) = normalize_virtual_path(proj.file.trim()) {
+            let p = Path::new(&name);
             if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pkg")) {
                 let candidate = scene_dir.join(p);
                 if candidate.is_file() {
@@ -534,6 +536,52 @@ pub(crate) fn normalize_virtual_path(path: &str) -> Option<String> {
 mod tests {
     use super::*;
     use frame_pkg::build_synthetic_pkg;
+
+    #[test]
+    fn names_from_a_wallpaper_stay_inside_the_asset_folders() {
+        let dir = std::env::temp_dir().join(format!("frame-assets-{}", std::process::id()));
+        let effect = dir.join("we/effects/blur/shaders");
+        let scene = dir.join("scene");
+        fs::create_dir_all(effect.join("sub")).unwrap();
+        fs::create_dir_all(&scene).unwrap();
+        for file in ["blur.vert", "blur.frag", "sub/common.h"] {
+            fs::write(effect.join(file), "in").unwrap();
+        }
+        for file in ["out.vert", "out.frag", "out.h", "out.pkg"] {
+            fs::write(dir.join(file), "out").unwrap();
+        }
+        let source = SceneAssetSource::from_parts(None, Some(scene.clone()), Some(dir.join("we")));
+        assert!(source.read_shader_pair("blur").is_some());
+        assert!(source.read_shader_include("sub/common.h").is_some());
+        assert!(source.read_shader_include("sub\\common.h").is_some());
+        let absolute = dir.join("out").display().to_string();
+        for name in ["../../../../out", "..\\..\\..\\..\\out", &absolute] {
+            assert!(source.read_shader_pair(name).is_none(), "{name}");
+            assert!(
+                source.read_shader_include(&format!("{name}.h")).is_none(),
+                "{name}"
+            );
+            assert!(!source.has_project_shader(name), "{name}");
+            assert!(
+                find_asset_file(&scene, &format!("{name}.h")).is_none(),
+                "{name}"
+            );
+        }
+
+        fs::write(scene.join("Mixed Case.pkg"), "in").unwrap();
+        let find = |file: &str| {
+            let json = serde_json::json!({ "type": "scene", "file": file }).to_string();
+            fs::write(scene.join("project.json"), json).unwrap();
+            find_scene_pkg_in_dir(&scene)
+        };
+        let own = Some(scene.join("Mixed Case.pkg"));
+        assert_eq!(find("Mixed Case.pkg"), own);
+        assert_eq!(find("Mixed Case.json"), own);
+        // The only package of the folder is used instead.
+        assert_eq!(find("../out.pkg"), own);
+        assert_eq!(find(&format!("{absolute}.pkg")), own);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn resolves_pkg_over_scene_dir_and_blocks_traversal() {

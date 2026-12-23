@@ -84,6 +84,12 @@ pub struct WallpaperDisplayOverride {
     /// Gamma exponent (`0.25..=2.5`, default `1.0`; higher values brighten midtones).
     #[serde(default = "default_one")]
     pub gamma: f32,
+    /// Mirror wallpaper horizontally (#93).
+    #[serde(default)]
+    pub flip_x: bool,
+    /// Mirror wallpaper vertically (#93).
+    #[serde(default)]
+    pub flip_y: bool,
 }
 
 impl Default for WallpaperDisplayOverride {
@@ -96,6 +102,8 @@ impl Default for WallpaperDisplayOverride {
             brightness: 1.0,
             contrast: 1.0,
             gamma: 1.0,
+            flip_x: false,
+            flip_y: false,
         }
     }
 }
@@ -120,6 +128,18 @@ impl WallpaperDisplayOverride {
             || (self.brightness - 1.0).abs() > 1e-3
             || (self.contrast - 1.0).abs() > 1e-3
             || (self.gamma - 1.0).abs() > 1e-3
+    }
+
+    /// Builds a CSS `transform` string for Web/Media wallpapers when horizontal or vertical
+    /// flipping is enabled, or `None` when unflipped (#93).
+    #[must_use]
+    pub fn to_css_transform(&self) -> Option<String> {
+        match (self.flip_x, self.flip_y) {
+            (true, true) => Some("scale(-1, -1)".to_string()),
+            (true, false) => Some("scaleX(-1)".to_string()),
+            (false, true) => Some("scaleY(-1)".to_string()),
+            (false, false) => None,
+        }
     }
 
     /// Builds a hardware-accelerated CSS `filter` string for Web/Media wallpapers when
@@ -308,7 +328,7 @@ impl MusicWallpaperConfig {
 pub struct AppSettings {
     /// Schema version for forward migrations.
     pub version: u32,
-    /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, or `"tr"`).
+    /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, `"tr"`, `"es"`, or `"ar"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,
@@ -534,9 +554,7 @@ impl AppSettings {
                 tmp_path.display()
             )
         })?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
+        // Replaces the old file in one step, so that a crash cannot lose the settings.
         fs::rename(&tmp_path, path)
             .map_err(|e| format!("failed to commit settings `{}`: {e}", path.display()))?;
         Ok(())
@@ -824,6 +842,8 @@ impl AppSettings {
             "auto" => "auto".to_string(),
             "zh-cn" | "zh_cn" | "zh" | "zh-hans" => "zh-CN".to_string(),
             "tr" | "tr-tr" | "tr_tr" => "tr".to_string(),
+            value if value.split(['-', '_']).next() == Some("es") => "es".to_string(),
+            "ar" | "ar-sa" | "ar_sa" | "ar-eg" => "ar".to_string(),
             _ => "en".to_string(),
         };
         self.target_fps = self.target_fps.clamp(1, 240);
@@ -1022,6 +1042,33 @@ mod tests {
         );
     }
 
+    /// Another process never finds the settings missing while they are being replaced.
+    #[cfg(unix)]
+    #[test]
+    fn saving_never_leaves_a_moment_without_a_settings_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("frame_rust_save_{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let cfg = AppSettings::default();
+        cfg.save(&path).expect("first save");
+        let done = AtomicBool::new(false);
+        let missing = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let mut missing = false;
+                while !done.load(Ordering::Relaxed) {
+                    missing |= !path.exists();
+                }
+                missing
+            });
+            let saved: Result<(), String> = (0..500).try_for_each(|_| cfg.save(&path));
+            done.store(true, Ordering::Relaxed);
+            saved.expect("save again");
+            watcher.join().unwrap()
+        });
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!missing);
+    }
+
     #[test]
     fn round_trips_settings_atomically_and_clamps_invalid_values() {
         let tmp = std::env::temp_dir().join("frame_rust_settings_roundtrip_test.json");
@@ -1163,6 +1210,18 @@ mod tests {
         let tr_roundtrip: AppSettings =
             serde_json::from_str(&tr_cfg.to_pretty_json().unwrap()).unwrap();
         assert_eq!(tr_roundtrip.language, "tr");
+
+        for language in ["es", "es-ES", "es_CO", "es-MX"] {
+            let mut spanish = AppSettings {
+                language: language.to_string(),
+                ..AppSettings::default()
+            };
+            spanish.sanitize();
+            assert_eq!(spanish.language, "es");
+            let roundtrip: AppSettings =
+                serde_json::from_str(&spanish.to_pretty_json().unwrap()).unwrap();
+            assert_eq!(roundtrip.language, "es");
+        }
 
         let mut invalid = AppSettings {
             language: "français".to_string(),

@@ -291,7 +291,7 @@ html, body {
   font-size: 13px;
   font-weight: 400;
   white-space: nowrap;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
   transition: background 75ms ease;
 }
@@ -445,7 +445,7 @@ html, body {
 
 .search-clear:hover { color: var(--text-primary); }
 
-.num-input { width: 68px; font-family: var(--font-mono); text-align: right; }
+.num-input { width: 68px; font-family: var(--font-mono); text-align: end; }
 
 .win-select {
   height: 32px;
@@ -623,7 +623,7 @@ html, body {
   overflow-y: auto;
   padding: 10px 12px 18px 12px;
   background: #171b21;
-  border-right: 1px solid var(--stroke-subtle);
+  border-inline-end: 1px solid var(--stroke-subtle);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -830,7 +830,7 @@ html, body {
   width: 356px;
   flex-shrink: 0;
   background: #1b1f26;
-  border-left: 1px solid var(--stroke-subtle);
+  border-inline-start: 1px solid var(--stroke-subtle);
   display: flex;
   flex-direction: column;
   overflow-y: auto;
@@ -913,9 +913,10 @@ html, body {
 .prop-label { font-size: 12.5px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; }
 .prop-sub { font-size: 11px; color: var(--text-tertiary); }
 .wp-audio-card { display: flex; flex-direction: column; gap: 7px; }
+.wp-flip-checks { display: flex; align-items: center; gap: 12px; }
 .wp-audio-card .is-muted-row { opacity: 0.48; pointer-events: none; }
 .prop-slider-wrap { display: flex; align-items: center; gap: 10px; }
-.mono-val { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-secondary); min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
+.mono-val { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-secondary); min-width: 44px; text-align: end; font-variant-numeric: tabular-nums; }
 .prop-shortcut-fields { display: flex; flex-direction: column; gap: 6px; }
 .prop-shortcut-fields[hidden] { display: none; }
 .prop-path-wrap { display: flex; align-items: center; gap: 6px; }
@@ -1227,7 +1228,7 @@ html, body {
 }
 
 .ctx-menu[hidden] { display: none; }
-.ctx-item { display: flex; align-items: center; width: 100%; height: 30px; padding: 0 10px; background: transparent; border: none; border-radius: 4px; color: var(--text-primary); font-family: var(--font-ui); font-size: 13px; text-align: left; cursor: pointer; }
+.ctx-item { display: flex; align-items: center; width: 100%; height: 30px; padding: 0 10px; background: transparent; border: none; border-radius: 4px; color: var(--text-primary); font-family: var(--font-ui); font-size: 13px; text-align: start; cursor: pointer; }
 .ctx-item[hidden] { display: none; }
 .ctx-item:hover { background: var(--control-hover); }
 .ctx-item.is-danger { color: var(--status-error); }
@@ -1342,7 +1343,7 @@ html, body {
 .upd-size-pill {
   font-size: 11.5px;
   color: var(--text-tertiary);
-  margin-left: 2px;
+  margin-inline-start: 2px;
 }
 .upd-size-pill[hidden] { display: none; }
 
@@ -1383,7 +1384,7 @@ html, body {
 }
 .upd-notes-box ul {
   margin: 0;
-  padding-left: 17px;
+  padding-inline-start: 17px;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -1502,7 +1503,7 @@ html, body {
   padding: 11px 14px;
   background: rgba(255, 255, 255, 0.035);
   border-bottom: 1px solid var(--stroke-subtle);
-  border-left: 3px solid var(--accent);
+  border-inline-start: 3px solid var(--accent);
 }
 .ws-guide-banner[hidden] { display: none; }
 
@@ -1760,7 +1761,7 @@ html, body {
 .ob-preset-card {
   appearance: none;
   width: 100%;
-  text-align: left;
+  text-align: start;
   padding: 10px 13px;
   background: transparent;
   border: none;
@@ -2579,3 +2580,10 @@ html, body {
   opacity: 0.48;
   pointer-events: none;
 }
+
+/* Arabic: keep letters joined */
+html[dir="rtl"] * { letter-spacing: normal !important; }
+
+/* Arabic: wrap the source tabs and keep numbers in reading order */
+html[dir="rtl"] #discover-source-pivot { flex-shrink: 1; min-width: 0; max-width: 100%; }
+html[dir="rtl"] .discover-command-bar { flex-wrap: wrap; height: auto; }

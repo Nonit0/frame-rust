@@ -108,6 +108,13 @@ impl TrackCycle {
     }
 }
 
+/// Whether `bytes` is a sound file `rodio` can read.
+fn decodes(bytes: &[u8], layer: &str) -> bool {
+    Decoder::new(Cursor::new(bytes.to_vec()))
+        .inspect_err(|err| tracing::warn!(layer, error = %err, "skipping scene sound track"))
+        .is_ok()
+}
+
 fn append_track(player: &Player, bytes: &[u8], repeat: bool, layer: &str) -> bool {
     match Decoder::new(Cursor::new(bytes.to_vec())) {
         Ok(src) if repeat => player.append(src.repeat_infinite()),
@@ -183,7 +190,11 @@ impl SceneSoundPlayer {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64);
-        for (idx, spec) in specs.into_iter().enumerate() {
+        for (idx, mut spec) in specs.into_iter().enumerate() {
+            // A layer that picks among tracks must not lose to one broken track.
+            if spec.tracks.len() > 1 {
+                spec.tracks.retain(|bytes| decodes(bytes, &spec.name));
+            }
             if spec.tracks.is_empty() {
                 continue;
             }
@@ -321,6 +332,11 @@ impl SceneSoundPlayer {
             return;
         }
         self.paused = paused;
+        if !paused {
+            // The paused loop does not call `tick`: without this the whole pause would be
+            // taken off the wait before the next random track.
+            self.last_tick = Instant::now();
+        }
         for layer in &self.layers {
             if paused {
                 layer.player.pause();
@@ -436,6 +452,14 @@ mod tests {
             }
         }
         assert!(played.iter().all(|n| *n > 5), "{played:?}");
+    }
+
+    #[test]
+    fn time_spent_paused_is_not_counted_against_the_next_track() {
+        let mut player = SceneSoundPlayer::start(Vec::new(), 0.0, true);
+        player.last_tick -= std::time::Duration::from_secs(60);
+        player.set_paused(false);
+        assert!(player.last_tick.elapsed().as_secs() < 1);
     }
 
     #[test]

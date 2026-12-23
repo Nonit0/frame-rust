@@ -28,7 +28,7 @@ pub enum UiRequest {
     Bootstrap,
     /// Persist and apply the selected UI language immediately.
     SetLanguage {
-        /// Language code (`"en"`, `"zh-CN"`, or `"tr"`).
+        /// Language code (`"en"`, `"zh-CN"`, `"tr"`, `"es"`, or `"ar"`).
         language: String,
     },
     /// Re-scan Steam Workshop, WE default presets, and custom directories.
@@ -103,6 +103,12 @@ pub enum UiRequest {
         /// Gamma exponent (`0.25..=2.5`, default `1.0`).
         #[serde(default)]
         gamma: Option<f32>,
+        /// Mirror wallpaper horizontally (#93).
+        #[serde(default)]
+        flip_x: Option<bool>,
+        /// Mirror wallpaper vertically (#93).
+        #[serde(default)]
+        flip_y: Option<bool>,
         /// Immediately reload if this wallpaper is currently running.
         apply_now: Option<bool>,
     },
@@ -240,7 +246,7 @@ pub enum UiRequest {
         playlist_favorites_only: Option<bool>,
         /// Shuffle playlist rotation order.
         playlist_shuffle: Option<bool>,
-        /// UI language code (`"en"`, `"zh-CN"`, or `"tr"`).
+        /// UI language code (`"en"`, `"zh-CN"`, `"tr"`, `"es"`, or `"ar"`).
         #[serde(default)]
         language: Option<String>,
         /// Optional manual WE `assets/` path override.
@@ -585,6 +591,10 @@ pub struct UiWallpaperItem {
     pub contrast: f32,
     /// Per-wallpaper gamma exponent (`0.25..=2.5`, default `1.0`).
     pub gamma: f32,
+    /// Per-wallpaper horizontal mirror toggle (#93).
+    pub flip_x: bool,
+    /// Per-wallpaper vertical mirror toggle (#93).
+    pub flip_y: bool,
 }
 
 /// Serializable property control definition for the Inspector panel.
@@ -691,7 +701,7 @@ impl UiMusicSettingsDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSettingsDto {
-    /// UI language code (`"en"`, `"zh-CN"`, or `"tr"`).
+    /// UI language code (`"en"`, `"zh-CN"`, `"tr"`, `"es"`, or `"ar"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,
@@ -1065,6 +1075,8 @@ fn imported_path_to_ui(
             brightness: disp.brightness,
             contrast: disp.contrast,
             gamma: disp.gamma,
+            flip_x: disp.flip_x,
+            flip_y: disp.flip_y,
         });
     }
 
@@ -1149,6 +1161,8 @@ fn imported_path_to_ui(
         brightness: disp.brightness,
         contrast: disp.contrast,
         gamma: disp.gamma,
+        flip_x: disp.flip_x,
+        flip_y: disp.flip_y,
     })
 }
 
@@ -1217,6 +1231,8 @@ fn wallpaper_entry_to_ui(
         brightness: disp.brightness,
         contrast: disp.contrast,
         gamma: disp.gamma,
+        flip_x: disp.flip_x,
+        flip_y: disp.flip_y,
     }
 }
 

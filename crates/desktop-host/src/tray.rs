@@ -28,11 +28,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
     HICON, HMENU, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MENUINFO, MF_DISABLED, MF_ENABLED,
-    MF_GRAYED, MF_OWNERDRAW, MIM_BACKGROUND, MIM_STYLE, MNS_NOCHECK, PM_REMOVE, PeekMessageW,
-    PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetMenuInfo,
-    SetWindowLongPtrW, TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DRAWITEM, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    MF_GRAYED, MF_OWNERDRAW, MIM_BACKGROUND, MIM_STYLE, MNS_NOCHECK, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMSUSPEND, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetMenuInfo, SetWindowLongPtrW, TPM_LEFTBUTTON, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+    WM_DRAWITEM, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -538,6 +539,27 @@ fn build_menu_items(
     items
 }
 
+/// Records sleep, resume and session-end messages, so a log shows what happened to the process
+/// around the time it disappeared. Logging only: every message keeps its default handling.
+fn log_system_event(msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    match msg {
+        WM_POWERBROADCAST if wparam.0 == PBT_APMSUSPEND as usize => {
+            tracing::info!("Windows is going to sleep");
+        }
+        WM_POWERBROADCAST if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize => {
+            tracing::info!("Windows resumed from sleep");
+        }
+        // `wparam` is zero when the session end was cancelled.
+        WM_ENDSESSION if wparam.0 != 0 => {
+            tracing::info!(
+                reason = format_args!("{:#x}", lparam.0),
+                "Windows asked the app to close (sign-out, shutdown or an installer)"
+            );
+        }
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -546,6 +568,7 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> LRESULT {
     // SAFETY: `GWLP_USERDATA` points to `Box<RefCell<TraySharedState>>` while `SystemTrayIcon` is alive.
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<TraySharedState>;
+    log_system_event(msg, wparam, lparam);
     if !ptr.is_null() {
         // SAFETY: Pointer is non-null and cleared in `SystemTrayIcon::drop` before deallocation.
         let state_cell = unsafe { &*ptr };

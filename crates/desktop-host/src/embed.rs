@@ -10,11 +10,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SMTO_NORMAL, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
-    SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
-    WS_THICKFRAME,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos,
+    WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -246,7 +246,7 @@ pub fn probe_and_prepare_desktop() -> Result<DesktopEmbedTarget> {
             WM_SPAWN_WORKER,
             WPARAM(0xD),
             LPARAM(0x1),
-            SMTO_NORMAL,
+            SMTO_NORMAL | SMTO_ABORTIFHUNG,
             1000,
             Some(&mut result),
         );
@@ -254,8 +254,13 @@ pub fn probe_and_prepare_desktop() -> Result<DesktopEmbedTarget> {
 
     let mut snapshot = inspect_desktop_hierarchy()?;
 
-    // If neither 24H2 child WorkerW nor classic sibling WorkerW appeared yet, retry with (0, 0).
-    if snapshot.progman_child_workerw.is_none() && snapshot.classic_sibling_workerw.is_none() {
+    // If neither 24H2 child WorkerW nor classic sibling WorkerW appeared yet, retry with (0, 0)
+    // and allow Explorer a short async settle window (fixes Windows 11 shells that spawn WorkerW
+    // slightly after returning from 0x052C, #80).
+    if snapshot.progman_child_workerw.is_none()
+        && snapshot.classic_sibling_workerw.is_none()
+        && !snapshot.progman_has_no_redirection_bitmap
+    {
         // SAFETY: Fallback `0x052C` trigger with zero parameters for older Windows builds.
         unsafe {
             let _ = SendMessageTimeoutW(
@@ -263,15 +268,35 @@ pub fn probe_and_prepare_desktop() -> Result<DesktopEmbedTarget> {
                 WM_SPAWN_WORKER,
                 WPARAM(0),
                 LPARAM(0),
-                SMTO_NORMAL,
+                SMTO_NORMAL | SMTO_ABORTIFHUNG,
                 1000,
                 Some(&mut result),
             );
         }
-        snapshot = inspect_desktop_hierarchy()?;
+        for _ in 0..4 {
+            snapshot = inspect_desktop_hierarchy()?;
+            if snapshot.progman_child_workerw.is_some()
+                || snapshot.classic_sibling_workerw.is_some()
+                || snapshot.progman_has_no_redirection_bitmap
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
     }
 
-    // Strategy selection:
+    select_embed_target(snapshot).inspect_err(|_| {
+        tracing::error!("desktop embedding probe failed — no usable target found");
+    })
+}
+
+/// Pure strategy selector mapping a probed [`DesktopHierarchySnapshot`] to a [`DesktopEmbedTarget`].
+fn select_embed_target(snapshot: DesktopHierarchySnapshot) -> Result<DesktopEmbedTarget> {
+    if snapshot.progman == 0 {
+        return Err(DesktopHostError::ProgmanNotFound);
+    }
+    let progman = HWND(snapshot.progman as *mut _);
+
     // 1. Windows 11 24H2+ Raised Desktop: Progman has WS_EX_NOREDIRECTIONBITMAP or directly
     //    owns BOTH SHELLDLL_DefView and a child WorkerW.
     if let Some(defview_raw) = snapshot.progman_child_defview
@@ -312,7 +337,37 @@ pub fn probe_and_prepare_desktop() -> Result<DesktopEmbedTarget> {
         });
     }
 
-    Err(DesktopHostError::DesktopTargetNotFound)
+    // 4. Fallback for Windows 10/11 systems where Explorer did not spawn a WorkerW (for example
+    //    when "Animate controls and elements inside windows" is disabled in Visual Effects, or
+    //    with third-party shell tools like ExplorerPatcher / StartAllBack, #80): Progman directly
+    //    hosts SHELLDLL_DefView, so we can still embed cleanly right behind SHELLDLL_DefView.
+    if let Some(defview_raw) = snapshot.progman_child_defview {
+        tracing::warn!(
+            progman = format!("0x{:X}", snapshot.progman),
+            defview = format!("0x{defview_raw:X}"),
+            "WorkerW did not spawn after 0x052C (animations disabled or custom shell); falling back to direct Progman embedding behind SHELLDLL_DefView"
+        );
+        return Ok(DesktopEmbedTarget {
+            mode: EmbeddingMode::RaisedDesktopProgmanChild,
+            parent_hwnd: progman,
+            insert_after_hwnd: Some(HWND(defview_raw as *mut _)),
+            snapshot,
+        });
+    }
+
+    // 5. Last-resort fallback: Progman exists (e.g. SHELLDLL_DefView lives under a top-level
+    //    WorkerW without a trailing sibling WorkerW, or icons are hidden without child WorkerW).
+    //    Parenting into Progman keeps wallpaper visible behind desktop icons instead of failing.
+    tracing::warn!(
+        hierarchy = %snapshot,
+        "no WorkerW or Progman SHELLDLL_DefView child found; falling back to direct Progman parent"
+    );
+    Ok(DesktopEmbedTarget {
+        mode: EmbeddingMode::ProgmanChildWorkerWFallback,
+        parent_hwnd: progman,
+        insert_after_hwnd: None,
+        snapshot,
+    })
 }
 
 /// Parents `child_hwnd` into the resolved desktop target, applies appropriate child and
@@ -552,4 +607,64 @@ unsafe extern "system" fn enum_top_level_proc(hwnd: HWND, lparam: LPARAM) -> BOO
     }
 
     BOOL(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_snapshot(progman: isize) -> DesktopHierarchySnapshot {
+        DesktopHierarchySnapshot {
+            progman,
+            progman_ex_style: 0,
+            progman_has_no_redirection_bitmap: false,
+            progman_child_defview: None,
+            progman_child_workerw: None,
+            top_level_defview_owner: None,
+            classic_sibling_workerw: None,
+            progman_rect: None,
+        }
+    }
+
+    #[test]
+    fn selects_24h2_raised_desktop_and_classic_workerw_modes() {
+        let mut s24 = empty_snapshot(0x100);
+        s24.progman_has_no_redirection_bitmap = true;
+        s24.progman_child_defview = Some(0x200);
+        let t24 = select_embed_target(s24).expect("24H2 target");
+        assert_eq!(t24.mode, EmbeddingMode::RaisedDesktopProgmanChild);
+        assert_eq!(t24.parent_hwnd.0 as isize, 0x100);
+        assert_eq!(t24.insert_after_hwnd.unwrap().0 as isize, 0x200);
+
+        let mut classic = empty_snapshot(0x100);
+        classic.classic_sibling_workerw = Some(0x300);
+        let tc = select_embed_target(classic).expect("classic target");
+        assert_eq!(tc.mode, EmbeddingMode::ClassicWorkerWSibling);
+        assert_eq!(tc.parent_hwnd.0 as isize, 0x300);
+        assert!(tc.insert_after_hwnd.is_none());
+    }
+
+    #[test]
+    fn falls_back_to_progman_behind_defview_when_workerw_does_not_spawn() {
+        // Reproduces #80: Windows 11 with window animations disabled — Progman owns
+        // SHELLDLL_DefView directly, but 0x052C produces neither WorkerW nor NOREDIRECTIONBITMAP.
+        let mut no_anim = empty_snapshot(0x100);
+        no_anim.progman_child_defview = Some(0x200);
+        let target = select_embed_target(no_anim).expect("direct Progman fallback");
+        assert_eq!(target.mode, EmbeddingMode::RaisedDesktopProgmanChild);
+        assert_eq!(target.parent_hwnd.0 as isize, 0x100);
+        assert_eq!(target.insert_after_hwnd.unwrap().0 as isize, 0x200);
+
+        // Progman exists with no DefView child and no WorkerW -> last-resort Progman fallback.
+        let bare = empty_snapshot(0x100);
+        let bare_target = select_embed_target(bare).expect("bare Progman fallback");
+        assert_eq!(bare_target.mode, EmbeddingMode::ProgmanChildWorkerWFallback);
+        assert_eq!(bare_target.parent_hwnd.0 as isize, 0x100);
+
+        // Missing Progman still reports ProgmanNotFound.
+        assert!(matches!(
+            select_embed_target(empty_snapshot(0)),
+            Err(DesktopHostError::ProgmanNotFound)
+        ));
+    }
 }

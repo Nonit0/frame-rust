@@ -12,8 +12,9 @@ pub use error::{PkgError, Result};
 pub use mdl::{
     MDL_VFLAG_BLEND_INDICES, MDL_VFLAG_BLEND_WEIGHTS, MDL_VFLAG_NORMAL, MDL_VFLAG_POSITION,
     MDL_VFLAG_TANGENT4, MDL_VFLAG_TEXCOORD, MDL_VFLAG_TEXCOORD_VEC4, MdlAnimation,
-    MdlAnimationMode, MdlAttachment, MdlBone, MdlBoneKeyframe, MdlFile, MdlSkeleton, MdlSubmesh,
-    MdlVertex, SyntheticMdlAnimation, build_synthetic_puppet_mdl,
+    MdlAnimationMode, MdlAttachment, MdlBone, MdlBoneKeyframe, MdlFile, MdlMorphTarget,
+    MdlMorphTrack, MdlMorphs, MdlSkeleton, MdlSubmesh, MdlVertex, SyntheticMdlAnimation,
+    build_synthetic_puppet_mdl,
 };
 pub use pkg::{PkgArchive, PkgEntry, PkgVersion, build_synthetic_pkg, normalize_virtual_path};
 pub use tex::{

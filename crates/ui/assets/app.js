@@ -2,7 +2,7 @@
   "use strict";
 
   const DEFAULT_LANGUAGE = "en";
-  const SUPPORTED_LANGUAGES = new Set(["en", "zh-CN", "tr"]);
+  const SUPPORTED_LANGUAGES = new Set(["en", "zh-CN", "tr", "es", "ar"]);
   const i18n = {
     language: DEFAULT_LANGUAGE,
     requested: DEFAULT_LANGUAGE,
@@ -136,6 +136,19 @@
     return key ? t(key, value) : (value || "");
   }
 
+  const EXTRA_TAG_KEYS = {
+    Customizable: "filter.customizable", Approved: "filter.approved",
+    "Audio responsive": "filter.audioResponsive", "Media Integration": "filter.mediaIntegration",
+    Everyone: "rating.everyone", Questionable: "rating.questionable", Mature: "rating.mature",
+    Scene: "type.scene", Video: "type.video", Web: "type.web", Application: "type.application",
+    "Video Texture": "tag.videoTexture",
+  };
+
+  function tagLabel(value) {
+    const key = EXTRA_TAG_KEYS[value];
+    return key ? t(key, value) : genreLabel(value);
+  }
+
   function resolutionLabel(value) {
     const key = RESOLUTION_KEYS[value];
     return key ? t(key, value) : (value || "");
@@ -204,6 +217,9 @@
     if (typeof window.__frameYouTubeLanguageChanged === "function") {
       window.__frameYouTubeLanguageChanged();
     }
+    if (typeof window.__frameMusicLanguageChanged === "function") {
+      window.__frameMusicLanguageChanged();
+    }
   }
 
   function loadCatalog(language) {
@@ -236,11 +252,13 @@
       i18n.language = DEFAULT_LANGUAGE;
       i18n.translations = null;
       document.documentElement.lang = DEFAULT_LANGUAGE;
+      document.documentElement.dir = DEFAULT_LANGUAGE === "ar" ? "rtl" : "ltr";
       applyTranslations();
       if (state.settings) renderAll();
       return;
     }
     document.documentElement.lang = target;
+    document.documentElement.dir = target === "ar" ? "rtl" : "ltr";
     const catalog = await loadCatalog(target);
     if (i18n.requested !== target) return;
     i18n.language = target;
@@ -258,7 +276,7 @@
   // Application wallpapers are Windows executables, so Linux does not list them.
   const APPLICATION_TYPES = IS_LINUX ? [] : ["Application"];
   const WE_TYPES = ["Scene", "Video", "Web", ...APPLICATION_TYPES];
-  const LIB_TYPES = ["Scene", "Video", "Web", ...APPLICATION_TYPES, "Live2D"];
+  const LIB_TYPES = ["Scene", "Video", "Web", ...APPLICATION_TYPES, "Live2D", "Image"];
   const WE_RATINGS = ["Everyone", "Questionable", "Mature"];
   const WE_RESOLUTIONS = [
     "1920 x 1080",
@@ -941,7 +959,7 @@
     const typeArr = [...f.types];
     const primaryType = typeArr.length === 1 ? typeArr[0] : "";
     if (typeArr.length > 1) {
-      for (const t of typeArr) extraTags.push(t);
+      for (const type of typeArr) extraTags.push(type);
     }
 
     post({
@@ -1211,7 +1229,7 @@
         searchClear.hidden = searchInp.value.length === 0;
       }
     } else if (isWs) {
-      searchInp.placeholder = t("discover.searchWorkshopPlaceholder", "Search Steam Workshop…");
+      searchInp.placeholder = t("discover.searchWorkshopPlaceholder", "Search Steam Workshop or paste ID…");
       if (prev !== next && isExternalDiscoverSource(prev)) {
         searchInp.value = "";
         searchClear.hidden = true;
@@ -1246,7 +1264,7 @@
         const meta = EXTERNAL_SOURCE_META[state.discoverSource];
         searchInp.placeholder = t(meta.placeholderKey, meta.placeholder);
       } else if (state.discoverSource === "workshop") {
-        searchInp.placeholder = t("discover.searchWorkshopPlaceholder", "Search Steam Workshop…");
+        searchInp.placeholder = t("discover.searchWorkshopPlaceholder", "Search Steam Workshop or paste ID…");
       }
     }
     if (state.discoverSource === "free") {
@@ -1416,7 +1434,7 @@
     for (const tag of item.tags || []) {
       const chip = document.createElement("span");
       chip.className = "meta-chip";
-      chip.textContent = tag;
+      chip.textContent = tagLabel(tag);
       tagsEl.appendChild(chip);
     }
 
@@ -1630,7 +1648,7 @@
     for (const tag of item.tags || []) {
       const chip = document.createElement("span");
       chip.className = "meta-chip";
-      chip.textContent = tag;
+      chip.textContent = tagLabel(tag);
       tagsEl.appendChild(chip);
     }
 
@@ -1697,12 +1715,26 @@
     }
   }
 
+  function extractSearchWorkshopId(raw) {
+    const s = String(raw || "").trim();
+    if (/^\d{6,15}$/.test(s)) return s;
+    const m = s.match(/(?:[?&]id=|communityfilepage\/)(\d{6,15})/i);
+    return m ? m[1] : null;
+  }
+
   function getFilteredLibrary() {
-    const q = state.search.trim().toLowerCase();
+    const rawQ = state.search.trim();
+    const q = rawQ.toLowerCase();
+    const idQ = extractSearchWorkshopId(rawQ);
     const f = state.libFilters;
     const favoritesOnly = state.view === "favorites";
     const list = state.library.filter((w) => {
       if (favoritesOnly && !w.isFavorite) return false;
+      // Direct Workshop ID / Steam URL search matches by ID or folder path regardless of tag/type filters.
+      if (idQ) {
+        const hayId = `${w.id || ""} ${w.workshopId || ""} ${w.path || ""} ${w.title || ""}`.toLowerCase();
+        return hayId.includes(idQ);
+      }
       if (f.audioOnly && !w.audioReactive) return false;
       if (f.mediaOnly && !w.mediaIntegration) return false;
       if (f.customizableOnly && (!w.properties || w.properties.length === 0)) return false;
@@ -1718,7 +1750,7 @@
         if (!hit) return false;
       }
       if (q) {
-        const hay = `${w.title} ${w.id} ${w.wallpaperType} ${w.source} ${(w.tags || []).join(" ")}`.toLowerCase();
+        const hay = `${w.title} ${w.id} ${w.workshopId || ""} ${w.path || ""} ${w.wallpaperType} ${w.source} ${(w.tags || []).join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -2109,7 +2141,7 @@
     if (img.src !== item.previewUrl) img.src = item.previewUrl;
     img.alt = item.title;
     document.getElementById("ws-insp-title").textContent = item.title;
-    document.getElementById("ws-insp-type").textContent = item.wallpaperType;
+    document.getElementById("ws-insp-type").textContent = tagLabel(item.wallpaperType);
     const resEl = document.getElementById("ws-insp-res");
     if (item.resolution) {
       resEl.hidden = false;
@@ -2129,7 +2161,7 @@
     for (const tag of item.tags || []) {
       const chip = document.createElement("span");
       chip.className = "meta-chip";
-      chip.textContent = tag;
+      chip.textContent = tagLabel(tag);
       tagsEl.appendChild(chip);
     }
 
@@ -2365,6 +2397,7 @@
       const supportsDisplay =
         wp.wallpaperType === "Scene" ||
         wp.wallpaperType === "Video" ||
+        wp.wallpaperType === "Web" ||
         wp.wallpaperType === "Live2D" ||
         wp.wallpaperType === "Preset";
       card.hidden = !supportsDisplay;
@@ -2372,6 +2405,9 @@
         const alignSel = document.getElementById("wp-alignment");
         const speedInp = document.getElementById("wp-speed");
         const speedVal = document.getElementById("wp-speed-val");
+        const flipXInp = document.getElementById("wp-flip-x");
+        const flipYInp = document.getElementById("wp-flip-y");
+        const flipRow = document.getElementById("wp-flip-row");
         const align = wp.alignment || (wp.wallpaperType === "Live2D" ? "contain" : "cover");
         const speed = Number(wp.playbackSpeed != null ? wp.playbackSpeed : 1.0);
 
@@ -2379,6 +2415,9 @@
         speedInp.value = String(Math.max(0.25, Math.min(2.0, speed)));
         speedVal.textContent = `${Number(speedInp.value).toFixed(2)}×`;
         updateSliderFill(speedInp);
+        if (flipRow) flipRow.hidden = wp.wallpaperType === "Live2D";
+        if (flipXInp) flipXInp.checked = Boolean(wp.flipX);
+        if (flipYInp) flipYInp.checked = Boolean(wp.flipY);
       }
     }
 
@@ -3934,6 +3973,8 @@
     const wpBriInp = document.getElementById("wp-brightness");
     const wpConInp = document.getElementById("wp-contrast");
     const wpGamInp = document.getElementById("wp-gamma");
+    const wpFlipXInp = document.getElementById("wp-flip-x");
+    const wpFlipYInp = document.getElementById("wp-flip-y");
     function pushWallpaperDisplay() {
       const wp = selectedWallpaper();
       if (!wp) return;
@@ -3952,10 +3993,14 @@
         brightness: Number.isFinite(bri) ? bri : 1.0,
         contrast: Number.isFinite(con) ? con : 1.0,
         gamma: Number.isFinite(gam) ? gam : 1.0,
+        flip_x: Boolean(wpFlipXInp && wpFlipXInp.checked),
+        flip_y: Boolean(wpFlipYInp && wpFlipYInp.checked),
         apply_now: true,
       });
     }
     wpAlignSel.addEventListener("change", pushWallpaperDisplay);
+    if (wpFlipXInp) wpFlipXInp.addEventListener("change", pushWallpaperDisplay);
+    if (wpFlipYInp) wpFlipYInp.addEventListener("change", pushWallpaperDisplay);
     wpSpeedInp.addEventListener("input", () => {
       wpSpeedVal.textContent = `${Number(wpSpeedInp.value).toFixed(2)}×`;
       updateSliderFill(wpSpeedInp);
@@ -4239,8 +4284,9 @@
     const locateAssetsBtn = document.getElementById("btn-locate-we-assets");
     if (locateAssetsBtn) {
       locateAssetsBtn.addEventListener("click", () => {
+        state.settingsTab = "system";
+        renderSettingsTab();
         switchView("settings");
-        switchSettingsTab("general");
       });
     }
     document.getElementById("btn-browse-dir").addEventListener("click", () => post({ cmd: "browseFolder", target: "extraDir" }));
@@ -4433,7 +4479,7 @@
     netMon.dlLastSeenAt = Date.now();
     const note = document.getElementById("net-dl-note");
     if (note) {
-      const parts = [label || "Downloading"];
+      const parts = [label || t("common.downloading", "Downloading")];
       if (cur > 0) parts.push(formatNetBytes(cur));
       if (speedText) parts.push(speedText);
       note.textContent = parts.join(" · ");
@@ -4507,9 +4553,9 @@
       const resTag = tel && tel.height ? ` ${tel.height}p` : "";
       pillText.textContent = `↓ ${formatNetRate(curBps)}${resTag} · ${formatNetBytes(totalSession)}`;
     } else if (totalSession > 0) {
-      pillText.textContent = `Net: ${formatNetBytes(totalSession)}`;
+      pillText.textContent = t("network.totalPill", "Net: {size}", { size: formatNetBytes(totalSession) });
     } else {
-      pillText.textContent = "Net: Idle";
+      pillText.textContent = t("network.idlePill", "Net: Idle");
     }
 
     if (!netMon.open) return;
@@ -4520,18 +4566,18 @@
     document.getElementById("net-peak-mbps").textContent = formatNetMbps(netMon.peakBps);
     document.getElementById("net-stream-total").textContent = tel ? formatNetBytes(tel.sessionBytes) : "0 MB";
     document.getElementById("net-stream-time").textContent = tel
-      ? `${tel.paused ? "Paused · " : tel.isLive ? "LIVE · " : ""}${formatElapsedShort(tel.elapsedSecs)}`
-      : "Idle";
+      ? `${tel.paused ? t("status.paused", "Paused") + " · " : tel.isLive ? t("yt.live", "LIVE") + " · " : ""}${formatElapsedShort(tel.elapsedSecs)}`
+      : t("status.idle", "Idle");
     document.getElementById("net-session-total").textContent = formatNetBytes(totalSession);
     document.getElementById("net-dl-sub").textContent = netMon.dlSessionBytes > 0
-      ? `Downloads: ${formatNetBytes(netMon.dlSessionBytes)}`
-      : "Stream + downloads";
+      ? t("network.downloads", "Downloads: {size}", { size: formatNetBytes(netMon.dlSessionBytes) })
+      : t("network.streamDownloads", "Stream + downloads");
 
     const details = document.getElementById("net-stream-details");
     if (tel) {
       details.hidden = false;
       const resEl = document.getElementById("net-badge-res");
-      resEl.textContent = tel.width && tel.height ? `${tel.width}×${tel.height}` : "Buffering…";
+      resEl.textContent = tel.width && tel.height ? `${tel.width}×${tel.height}` : t("network.buffering", "Buffering…");
       resEl.classList.toggle("is-accent", Boolean(tel.height && tel.height >= 1440));
 
       const fpsEl = document.getElementById("net-badge-fps");
@@ -4560,14 +4606,14 @@
 
       const hwEl = document.getElementById("net-badge-hwdec");
       if (tel.hwdec) {
-        hwEl.textContent = tel.hwdec === "no" ? "SW decode" : tel.hwdec;
+        hwEl.textContent = tel.hwdec === "no" ? t("network.softwareDecode", "SW decode") : tel.hwdec;
         hwEl.hidden = false;
       } else {
         hwEl.hidden = true;
       }
 
       const bufSecs = Math.max(0, Number(tel.bufferSecs) || 0);
-      document.getElementById("net-buf-label").textContent = `Buffer: ${bufSecs.toFixed(1)}s`;
+      document.getElementById("net-buf-label").textContent = t("network.buffer", "Buffer: {seconds}s", { seconds: bufSecs.toFixed(1) });
       const brTotal = (Number(tel.videoBitrateBps) || 0) + (Number(tel.audioBitrateBps) || 0);
       document.getElementById("net-bitrate-label").textContent = brTotal > 0
         ? `${(brTotal / 1_000_000).toFixed(1)} Mbps`
@@ -4576,7 +4622,7 @@
       document.getElementById("net-buf-fill").style.width = `${fillPct.toFixed(1)}%`;
 
       const footBits = [`yt-${tel.videoId}`];
-      if (tel.droppedFrames > 0) footBits.push(`${tel.droppedFrames} dropped`);
+      if (tel.droppedFrames > 0) footBits.push(t("network.dropped", "{count} dropped", { count: tel.droppedFrames }));
       document.getElementById("net-meta-foot").textContent = footBits.join(" · ");
     } else {
       details.hidden = true;

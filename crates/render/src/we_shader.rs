@@ -83,6 +83,30 @@ pub struct SamplerAnnotation {
     pub combo_name: Option<String>,
     /// Optional `"default"` texture path (e.g. `"util/noise"`, `"util/clouds_256"`).
     pub default_texture: Option<String>,
+    /// `"components"`: macro of each channel of a packed mask (metallic, roughness, ...).
+    pub component_combos: Vec<Option<String>>,
+    /// `"require"`: macros that must have these values for the slot to count.
+    pub require: Vec<(String, i64)>,
+    /// `"requireany"`: one match in `require` is enough.
+    pub require_any: bool,
+}
+
+impl SamplerAnnotation {
+    /// Whether the slot applies with these macros.
+    #[must_use]
+    pub fn is_enabled(&self, combos: &BTreeMap<String, i64>) -> bool {
+        let mut checks = self
+            .require
+            .iter()
+            .map(|(name, value)| combos.get(name).copied().unwrap_or(0) == *value);
+        if self.require.is_empty() {
+            true
+        } else if self.require_any {
+            checks.any(|ok| ok)
+        } else {
+            checks.all(|ok| ok)
+        }
+    }
 }
 
 /// Scans vertex + fragment WE shader sources for `uniform sampler2D g_TextureN; // { ... }`
@@ -119,7 +143,27 @@ pub fn extract_sampler_annotations(vert_source: &str, frag_source: &str) -> Vec<
                     slot,
                     combo_name: None,
                     default_texture: None,
+                    component_combos: Vec::new(),
+                    require: Vec::new(),
+                    require_any: false,
                 });
+                if let Some(meta) = &meta {
+                    if let Some(list) = meta.get("components").and_then(|v| v.as_array()) {
+                        entry.component_combos = list
+                            .iter()
+                            .map(|c| c.get("combo").and_then(|v| v.as_str()).map(Into::into))
+                            .collect();
+                    }
+                    if let Some(map) = meta.get("require").and_then(|v| v.as_object()) {
+                        entry.require = map
+                            .iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_i64()?)))
+                            .collect();
+                    }
+                    if let Some(any) = meta.get("requireany").and_then(|v| v.as_bool()) {
+                        entry.require_any = any;
+                    }
+                }
                 if entry.combo_name.is_none() {
                     entry.combo_name = combo_name;
                 }

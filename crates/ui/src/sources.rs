@@ -259,7 +259,11 @@ where
                     });
                 }
             },
-        )?;
+        )
+        // A dropped connection must not leave a partial file of up to hundreds of MB.
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+        })?;
         if media_path.exists() {
             let _ = fs::remove_file(&media_path);
         }

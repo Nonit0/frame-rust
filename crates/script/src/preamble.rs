@@ -9,6 +9,295 @@
 pub(crate) const PREAMBLE_JS: &str = r#"
 'use strict';
 
+// Clean-room `Intl.DateTimeFormat` and locale-aware `Date.prototype.toLocale*String` polyfill
+// for QuickJS so Wallpaper Engine clock/date SceneScripts honor `locales` and `options` (#93).
+(function () {
+    const LOCALES = {
+        en: {
+            weekdaysLong: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+            weekdaysShort: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
+            weekdaysNarrow: ['S', 'M', 'T', 'W', 'T', 'F', 'S'],
+            monthsLong: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
+            monthsShort: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+            monthsNarrow: ['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'],
+            am: 'AM', pm: 'PM', defaultHour12: true, order: 'mdy', sep: '/'
+        },
+        zh: {
+            weekdaysLong: ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'],
+            weekdaysShort: ['周日', '周一', '周二', '周三', '周四', '周五', '周六'],
+            weekdaysNarrow: ['日', '一', '二', '三', '四', '五', '六'],
+            monthsLong: ['一月', '二月', '三月', '四月', '五月', '六月', '七月', '八月', '九月', '十月', '十一月', '十二月'],
+            monthsShort: ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'],
+            monthsNarrow: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'],
+            am: '上午', pm: '下午', defaultHour12: false, order: 'ymd', sep: '/', cjkYmd: true
+        },
+        ja: {
+            weekdaysLong: ['日曜日', '月曜日', '火曜日', '水曜日', '木曜日', '金曜日', '土曜日'],
+            weekdaysShort: ['日', '月', '火', '水', '木', '金', '土'],
+            weekdaysNarrow: ['日', '月', '火', '水', '木', '金', '土'],
+            monthsLong: ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'],
+            monthsShort: ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'],
+            monthsNarrow: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'],
+            am: '午前', pm: '午後', defaultHour12: false, order: 'ymd', sep: '/', cjkYmd: true
+        },
+        ko: {
+            weekdaysLong: ['일요일', '월요일', '화요일', '수요일', '목요일', '금요일', '토요일'],
+            weekdaysShort: ['일', '월', '화', '수', '목', '금', '토'],
+            weekdaysNarrow: ['일', '월', '화', '수', '목', '금', '토'],
+            monthsLong: ['1월', '2월', '3월', '4월', '5월', '6월', '7월', '8월', '9월', '10월', '11월', '12월'],
+            monthsShort: ['1월', '2월', '3월', '4월', '5월', '6월', '7월', '8월', '9월', '10월', '11월', '12월'],
+            monthsNarrow: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11월', '12'],
+            am: '오전', pm: '오후', defaultHour12: true, order: 'ymd', sep: '. '
+        },
+        tr: {
+            weekdaysLong: ['Pazar', 'Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'],
+            weekdaysShort: ['Paz', 'Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt'],
+            weekdaysNarrow: ['P', 'P', 'S', 'Ç', 'P', 'C', 'C'],
+            monthsLong: ['Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran', 'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık'],
+            monthsShort: ['Oca', 'Şub', 'Mar', 'Nis', 'May', 'Haz', 'Tem', 'Ağu', 'Eyl', 'Eki', 'Kas', 'Ara'],
+            monthsNarrow: ['O', 'Ş', 'M', 'N', 'M', 'H', 'T', 'A', 'E', 'E', 'K', 'A'],
+            am: 'ÖÖ', pm: 'ÖS', defaultHour12: false, order: 'dmy', sep: '.'
+        },
+        de: {
+            weekdaysLong: ['Sonntag', 'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag'],
+            weekdaysShort: ['So.', 'Mo.', 'Di.', 'Mi.', 'Do.', 'Fr.', 'Sa.'],
+            weekdaysNarrow: ['S', 'M', 'D', 'M', 'D', 'F', 'S'],
+            monthsLong: ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'],
+            monthsShort: ['Jan.', 'Feb.', 'März', 'Apr.', 'Mai', 'Juni', 'Juli', 'Aug.', 'Sept.', 'Okt.', 'Nov.', 'Dez.'],
+            monthsNarrow: ['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'],
+            am: 'AM', pm: 'PM', defaultHour12: false, order: 'dmy', sep: '.'
+        },
+        fr: {
+            weekdaysLong: ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'],
+            weekdaysShort: ['dim.', 'lun.', 'mar.', 'mer.', 'jeu.', 'ven.', 'sam.'],
+            weekdaysNarrow: ['D', 'L', 'M', 'M', 'J', 'V', 'S'],
+            monthsLong: ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'],
+            monthsShort: ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'],
+            monthsNarrow: ['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'],
+            am: 'AM', pm: 'PM', defaultHour12: false, order: 'dmy', sep: '/'
+        },
+        es: {
+            weekdaysLong: ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'],
+            weekdaysShort: ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'],
+            weekdaysNarrow: ['D', 'L', 'M', 'X', 'J', 'V', 'S'],
+            monthsLong: ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'],
+            monthsShort: ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'],
+            monthsNarrow: ['E', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'],
+            am: 'a. m.', pm: 'p. m.', defaultHour12: false, order: 'dmy', sep: '/'
+        },
+        ru: {
+            weekdaysLong: ['воскресенье', 'понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота'],
+            weekdaysShort: ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'],
+            weekdaysNarrow: ['В', 'П', 'В', 'С', 'Ч', 'П', 'С'],
+            monthsLong: ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'],
+            monthsShort: ['янв.', 'февр.', 'март', 'апр.', 'май', 'июнь', 'июль', 'авг.', 'сент.', 'окт.', 'нояб.', 'дек.'],
+            monthsNarrow: ['Я', 'Ф', 'М', 'А', 'М', 'И', 'И', 'А', 'С', 'О', 'Н', 'Д'],
+            am: 'AM', pm: 'PM', defaultHour12: false, order: 'dmy', sep: '.'
+        }
+    };
+
+    function pad2(n) { return n < 10 ? '0' + n : String(n); }
+
+    function resolveLocale(locales) {
+        let tag = '';
+        if (Array.isArray(locales) && locales.length > 0) {
+            tag = String(locales[0] || '');
+        } else if (typeof locales === 'string') {
+            tag = locales;
+        }
+        const raw = tag.trim().toLowerCase().replace(/_/g, '-');
+        const lang = raw.split('-')[0];
+        if (lang && LOCALES[lang]) {
+            const base = LOCALES[lang];
+            if (lang === 'en' && (raw === 'en-gb' || raw === 'en-au' || raw === 'en-nz')) {
+                return Object.assign({}, base, { order: 'dmy', defaultHour12: false });
+            }
+            return base;
+        }
+        return LOCALES.en;
+    }
+
+    function expandStyles(opts, mode) {
+        const o = opts && typeof opts === 'object' ? Object.assign({}, opts) : {};
+        if (o.dateStyle) {
+            if (o.dateStyle === 'full') {
+                o.weekday = 'long'; o.year = 'numeric'; o.month = 'long'; o.day = 'numeric';
+            } else if (o.dateStyle === 'long') {
+                o.year = 'numeric'; o.month = 'long'; o.day = 'numeric';
+            } else if (o.dateStyle === 'medium') {
+                o.year = 'numeric'; o.month = 'short'; o.day = 'numeric';
+            } else {
+                o.year = 'numeric'; o.month = 'numeric'; o.day = 'numeric';
+            }
+        }
+        if (o.timeStyle) {
+            o.hour = '2-digit'; o.minute = '2-digit';
+            if (o.timeStyle !== 'short') o.second = '2-digit';
+        }
+        const hasAnyDate = !!(o.weekday || o.year || o.month || o.day);
+        const hasAnyTime = !!(o.hour || o.minute || o.second);
+        if (!hasAnyDate && !hasAnyTime) {
+            if (mode === 'date') {
+                o.year = 'numeric'; o.month = 'numeric'; o.day = 'numeric';
+            } else if (mode === 'time') {
+                o.hour = '2-digit'; o.minute = '2-digit'; o.second = '2-digit';
+            } else {
+                o.year = 'numeric'; o.month = 'numeric'; o.day = 'numeric';
+                o.hour = '2-digit'; o.minute = '2-digit'; o.second = '2-digit';
+            }
+        }
+        return o;
+    }
+
+    function formatDateParts(dateObj, locales, options, mode) {
+        const d = dateObj instanceof Date ? dateObj : new Date(dateObj === undefined ? Date.now() : dateObj);
+        if (Number.isNaN(d.getTime())) return [{ type: 'literal', value: 'Invalid Date' }];
+        const loc = resolveLocale(locales);
+        const o = expandStyles(options, mode);
+        const parts = [];
+
+        const yearVal = d.getFullYear();
+        const monthIdx = d.getMonth();
+        const dayVal = d.getDate();
+        const wdIdx = d.getDay();
+
+        const hasDate = !!(o.weekday || o.year || o.month || o.day);
+        const hasTime = !!(o.hour || o.minute || o.second);
+
+        if (hasDate) {
+            const wdStr = o.weekday === 'long' ? loc.weekdaysLong[wdIdx]
+                : o.weekday === 'short' ? loc.weekdaysShort[wdIdx]
+                : o.weekday === 'narrow' ? loc.weekdaysNarrow[wdIdx]
+                : null;
+            const yStr = o.year === '2-digit' ? pad2(yearVal % 100)
+                : o.year ? String(yearVal) : null;
+            const mStr = o.month === 'long' ? loc.monthsLong[monthIdx]
+                : o.month === 'short' ? loc.monthsShort[monthIdx]
+                : o.month === 'narrow' ? loc.monthsNarrow[monthIdx]
+                : o.month === '2-digit' ? pad2(monthIdx + 1)
+                : o.month === 'numeric' ? String(monthIdx + 1)
+                : null;
+            const dStr = o.day === '2-digit' ? pad2(dayVal)
+                : o.day === 'numeric' ? String(dayVal)
+                : null;
+            const monthIsWord = o.month === 'long' || o.month === 'short' || o.month === 'narrow';
+
+            if (wdStr && !loc.cjkYmd) {
+                parts.push({ type: 'weekday', value: wdStr });
+                if (yStr || mStr || dStr) parts.push({ type: 'literal', value: ', ' });
+            }
+
+            if (loc.cjkYmd && (yStr || mStr || dStr)) {
+                if (monthIsWord) {
+                    if (yStr) { parts.push({ type: 'year', value: yStr }); parts.push({ type: 'literal', value: '年' }); }
+                    if (mStr) { parts.push({ type: 'month', value: mStr }); }
+                    if (dStr) { parts.push({ type: 'day', value: dStr }); parts.push({ type: 'literal', value: '日' }); }
+                } else {
+                    const seq = [
+                        yStr ? { type: 'year', value: yStr } : null,
+                        mStr ? { type: 'month', value: mStr } : null,
+                        dStr ? { type: 'day', value: dStr } : null
+                    ].filter(Boolean);
+                    seq.forEach((p, i) => {
+                        if (i > 0) parts.push({ type: 'literal', value: loc.sep });
+                        parts.push(p);
+                    });
+                }
+                if (wdStr) {
+                    parts.push({ type: 'literal', value: ' ' });
+                    parts.push({ type: 'weekday', value: wdStr });
+                }
+            } else if (yStr || mStr || dStr) {
+                if (monthIsWord) {
+                    if (loc.order === 'dmy') {
+                        if (dStr) { parts.push({ type: 'day', value: dStr }); if (mStr || yStr) parts.push({ type: 'literal', value: ' ' }); }
+                        if (mStr) { parts.push({ type: 'month', value: mStr }); if (yStr) parts.push({ type: 'literal', value: ' ' }); }
+                        if (yStr) parts.push({ type: 'year', value: yStr });
+                    } else {
+                        if (mStr) { parts.push({ type: 'month', value: mStr }); if (dStr) parts.push({ type: 'literal', value: ' ' }); }
+                        if (dStr) { parts.push({ type: 'day', value: dStr }); if (yStr) parts.push({ type: 'literal', value: ', ' }); }
+                        else if (mStr && yStr) parts.push({ type: 'literal', value: ' ' });
+                        if (yStr) parts.push({ type: 'year', value: yStr });
+                    }
+                } else {
+                    const orderMap = { y: yStr ? { type: 'year', value: yStr } : null, m: mStr ? { type: 'month', value: mStr } : null, d: dStr ? { type: 'day', value: dStr } : null };
+                    const seq = loc.order.split('').map(k => orderMap[k]).filter(Boolean);
+                    seq.forEach((p, i) => {
+                        if (i > 0) parts.push({ type: 'literal', value: loc.sep });
+                        parts.push(p);
+                    });
+                }
+            } else if (wdStr && loc.cjkYmd) {
+                parts.push({ type: 'weekday', value: wdStr });
+            }
+        }
+
+        if (hasDate && hasTime) {
+            parts.push({ type: 'literal', value: ', ' });
+        }
+
+        if (hasTime) {
+            const h24 = d.getHours();
+            const min = d.getMinutes();
+            const sec = d.getSeconds();
+            const use12 = o.hourCycle
+                ? (o.hourCycle === 'h11' || o.hourCycle === 'h12')
+                : (typeof o.hour12 === 'boolean' ? o.hour12 : loc.defaultHour12);
+            const isPm = h24 >= 12;
+            const hDisp = use12 ? ((h24 % 12) || 12) : h24;
+            const timeSeq = [];
+            if (o.hour) {
+                timeSeq.push({ type: 'hour', value: o.hour === '2-digit' ? pad2(hDisp) : String(hDisp) });
+            }
+            if (o.minute) {
+                timeSeq.push({ type: 'minute', value: o.minute === '2-digit' || o.hour ? pad2(min) : String(min) });
+            }
+            if (o.second) {
+                timeSeq.push({ type: 'second', value: o.second === '2-digit' || o.minute ? pad2(sec) : String(sec) });
+            }
+            timeSeq.forEach((p, i) => {
+                if (i > 0) parts.push({ type: 'literal', value: ':' });
+                parts.push(p);
+            });
+            if (use12 && o.hour) {
+                parts.push({ type: 'literal', value: ' ' });
+                parts.push({ type: 'dayPeriod', value: isPm ? loc.pm : loc.am });
+            }
+        }
+
+        return parts;
+    }
+
+    function formatDate(dateObj, locales, options, mode) {
+        return formatDateParts(dateObj, locales, options, mode).map(p => p.value).join('');
+    }
+
+    Date.prototype.toLocaleDateString = function (locales, options) {
+        return formatDate(this, locales, options, 'date');
+    };
+    Date.prototype.toLocaleTimeString = function (locales, options) {
+        return formatDate(this, locales, options, 'time');
+    };
+    Date.prototype.toLocaleString = function (locales, options) {
+        return formatDate(this, locales, options, 'datetime');
+    };
+
+    if (typeof globalThis.Intl !== 'object' || globalThis.Intl === null) {
+        globalThis.Intl = {};
+    }
+    if (typeof globalThis.Intl.DateTimeFormat !== 'function') {
+        globalThis.Intl.DateTimeFormat = function DateTimeFormat(locales, options) {
+            const loc = locales;
+            const opts = options;
+            return {
+                format(date) { return formatDate(date, loc, opts, 'date'); },
+                formatToParts(date) { return formatDateParts(date, loc, opts, 'date'); },
+                resolvedOptions() { return Object.assign({ locale: typeof loc === 'string' && loc ? loc : 'en-US' }, opts || {}); }
+            };
+        };
+    }
+})();
+
 class Vec2 {
     constructor(x, y) {
         if (typeof x === 'string') {
@@ -287,6 +576,7 @@ globalThis.__weAudioBuffers = [];
 globalThis.__weScripts = [];
 globalThis.__weLayers = {};
 globalThis.__weLayerList = [];
+globalThis.__weLayerOrder = [];
 globalThis.__weMutatedLayers = Object.create(null);
 globalThis.__weLayerOps = [];
 globalThis.__weSoundTriggers = [];
@@ -334,7 +624,11 @@ globalThis.__weScene = {
     getLayerCount() {
         return globalThis.__weLayerList.length;
     },
-    getLayerIndex(name) {
+    getLayerIndex(layer) {
+        // A layer object is looked up by its key: several layers can share a name.
+        const name = typeof layer === 'string' ? layer : (layer && (layer.__key || layer.name));
+        const index = globalThis.__weLayerOrder.indexOf(name);
+        if (index >= 0) return index;
         for (let i = 0; i < globalThis.__weLayerList.length; i++) {
             if (globalThis.__weLayerList[i].name === name) return i;
         }
@@ -369,8 +663,8 @@ globalThis.__weScene = {
         return layer;
     },
     destroyLayer(layer) {
-        if (!layer || typeof layer.name !== 'string') return;
-        const name = layer.name;
+        if (!layer || typeof layer.__key !== 'string') return;
+        const name = layer.__key;
         globalThis.__weLayerOps.push({ op: 'destroy', name: name });
         delete globalThis.__weLayers[name];
         delete globalThis.__weMutatedLayers[name];
@@ -378,9 +672,9 @@ globalThis.__weScene = {
         if (idx >= 0) globalThis.__weLayerList.splice(idx, 1);
     },
     sortLayer(layer, index) {
-        if (!layer || typeof layer.name !== 'string') return;
+        if (!layer || typeof layer.__key !== 'string') return;
         const idx = Math.max(0, Math.floor(Number(index) || 0));
-        globalThis.__weLayerOps.push({ op: 'sort', name: layer.name, index: idx });
+        globalThis.__weLayerOps.push({ op: 'sort', name: layer.__key, index: idx });
     },
 };
 
@@ -392,7 +686,9 @@ globalThis.__weRegisterLayer = function(d) {
     const name = d.name;
     const markDirty = () => { globalThis.__weMutatedLayers[name] = true; };
     const layer = {
-        name: name,
+        // Layers that share a name have a number after it, which scripts do not see.
+        name: name.split('\u0001')[0],
+        __key: name,
         __origin: new Vec3(d.origin[0], d.origin[1], d.origin[2]),
         __scale: new Vec3(d.scale[0], d.scale[1], d.scale[2]),
         __angles: new Vec3(d.angles[0], d.angles[1], d.angles[2]),
@@ -400,6 +696,7 @@ globalThis.__weRegisterLayer = function(d) {
         __visible: d.visible,
         __color: new Vec3(d.color[0], d.color[1], d.color[2]),
         __text: d.text,
+        __alignment: d.alignment || 'center',
         __texFrame: null,
         __texFrameCount: 1,
         __texDuration: 1.0,
@@ -420,6 +717,8 @@ globalThis.__weRegisterLayer = function(d) {
         set color(v) { this.__color = new Vec3(v); markDirty(); },
         get text() { return this.__text; },
         set text(v) { this.__text = String(v == null ? '' : v); markDirty(); },
+        get alignment() { return this.__alignment; },
+        set alignment(v) { this.__alignment = String(v || 'center'); markDirty(); },
         play() { globalThis.__weSoundTriggers.push(name); },
         stop() {},
         pause() {},
@@ -552,7 +851,7 @@ globalThis.__weTakeLayerMutations = function() {
         const l = globalThis.__weLayers[k];
         if (!l) continue;
         out.push({
-            name: l.name,
+            name: l.__key,
             origin: [l.__origin.x, l.__origin.y, l.__origin.z],
             scale: [l.__scale.x, l.__scale.y, l.__scale.z],
             angles: [l.__angles.x, l.__angles.y, l.__angles.z],
@@ -561,6 +860,7 @@ globalThis.__weTakeLayerMutations = function() {
             color: [l.__color.x, l.__color.y, l.__color.z],
             text: l.__text,
             texFrame: l.__texFrame,
+            alignment: l.__alignment,
         });
     }
     globalThis.__weMutatedLayers = Object.create(null);
@@ -698,7 +998,7 @@ globalThis.__weTickFrame = function(frametime, runtime, cx, cy, cz) {
                 const f = Math.min(fc - 1, Math.floor((l.__texElapsed / dur) * fc));
                 if (l.__texFrame !== f) {
                     l.__texFrame = f;
-                    globalThis.__weMutatedLayers[l.name] = true;
+                    globalThis.__weMutatedLayers[l.__key] = true;
                 }
             }
         }
@@ -796,11 +1096,11 @@ globalThis.__weDispatchMedia = function(propsEvent, playbackState, positionSec, 
 globalThis.__weIsHit = function(rec, hits) {
     if (hits === false) return false;
     if (!hits || !rec.layer) return true;
-    return hits[rec.layer.name] !== false;
+    return hits[rec.layer.__key] !== false;
 };
 
 globalThis.__weIsHovered = function(rec, wx, wy, hits) {
-    const measured = hits === false || (hits && rec.layer && rec.layer.name in hits);
+    const measured = hits === false || (hits && rec.layer && rec.layer.__key in hits);
     return measured
         ? globalThis.__weIsHit(rec, hits)
         : globalThis.__weHitTestLayer(rec.layer, wx, wy);

@@ -29,7 +29,38 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
 const STEAM_HOST: &str = "steamcommunity.com";
+const STEAM_API_HOST: &str = "api.steampowered.com";
 const WE_APP_ID: u32 = 431_960;
+
+/// Extracts a numeric Steam Workshop ID when `search` is either a raw Workshop ID
+/// (e.g. `"3493548690"`) or a Steam Workshop URL (`sharedfiles/filedetails/?id=3493548690`,
+/// `steam://url/CommunityFilePage/3493548690`).
+#[must_use]
+pub fn extract_workshop_id_query(search: &str) -> Option<String> {
+    let trimmed = search.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if (6..=15).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(trimmed.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find("id=") {
+        let rest = &trimmed[pos + 3..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if (6..=15).contains(&digits.len()) {
+            return Some(digits);
+        }
+    }
+    if let Some(pos) = lower.find("communityfilepage/") {
+        let rest = &trimmed[pos + "communityfilepage/".len()..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if (6..=15).contains(&digits.len()) {
+            return Some(digits);
+        }
+    }
+    None
+}
 
 /// Query parameters for browsing Wallpaper Engine Steam Workshop items.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -181,10 +212,16 @@ pub fn build_workshop_request_path(query: &WorkshopQuery) -> String {
 }
 
 /// Fetches and parses a page of public Steam Workshop Wallpaper Engine entries via Windows `WinHttp`.
+///
+/// When `query.search` is a direct Workshop ID (e.g. `3493548690`) or Steam Workshop URL, resolves
+/// that exact item directly through Valve's public keyless `GetPublishedFileDetails` endpoint.
 pub fn fetch_workshop_page(
     query: &WorkshopQuery,
     installed_ids: &BTreeSet<String>,
 ) -> WorkshopPageResult {
+    if let Some(id) = extract_workshop_id_query(&query.search) {
+        return fetch_workshop_item_by_id(&id, query, installed_ids);
+    }
     let req_path = build_workshop_request_path(query);
     match https_get(STEAM_HOST, &req_path) {
         Ok(html) => match parse_workshop_html(&html, query, installed_ids) {
@@ -207,6 +244,178 @@ pub fn fetch_workshop_page(
             error: Some(err),
         },
     }
+}
+
+fn fetch_workshop_item_by_id(
+    workshop_id: &str,
+    query: &WorkshopQuery,
+    installed_ids: &BTreeSet<String>,
+) -> WorkshopPageResult {
+    let form_body = format!("itemcount=1&publishedfileids%5B0%5D={workshop_id}");
+    match https_post_form(
+        STEAM_API_HOST,
+        "/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
+        &form_body,
+    ) {
+        Ok(json_body) => {
+            match parse_published_file_details_json(&json_body, query, installed_ids) {
+                Ok(res) => res,
+                Err(err) => WorkshopPageResult {
+                    query: query.clone(),
+                    page: 1,
+                    total_pages: 1,
+                    total_count: 0,
+                    items: Vec::new(),
+                    error: Some(err),
+                },
+            }
+        }
+        Err(err) => WorkshopPageResult {
+            query: query.clone(),
+            page: 1,
+            total_pages: 1,
+            total_count: 0,
+            items: Vec::new(),
+            error: Some(err),
+        },
+    }
+}
+
+/// Parses Steam's public `ISteamRemoteStorage/GetPublishedFileDetails/v1/` JSON response into a
+/// single-item [`WorkshopPageResult`] (verifying `consumer_app_id == 431960`).
+pub fn parse_published_file_details_json(
+    json_str: &str,
+    query: &WorkshopQuery,
+    installed_ids: &BTreeSet<String>,
+) -> Result<WorkshopPageResult, String> {
+    let root: Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("Failed to parse Steam Workshop item response: {e}"))?;
+    let detail = root
+        .get("response")
+        .and_then(|r| r.get("publishedfiledetails"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| "Steam Workshop item was not found".to_string())?;
+
+    let result_code = detail.get("result").and_then(Value::as_u64).unwrap_or(0);
+    if result_code != 1 {
+        return Ok(WorkshopPageResult {
+            query: query.clone(),
+            page: 1,
+            total_pages: 1,
+            total_count: 0,
+            items: Vec::new(),
+            error: None,
+        });
+    }
+    let app_id = detail
+        .get("consumer_app_id")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if app_id != u64::from(WE_APP_ID) {
+        return Ok(WorkshopPageResult {
+            query: query.clone(),
+            page: 1,
+            total_pages: 1,
+            total_count: 0,
+            items: Vec::new(),
+            error: Some(format!(
+                "Workshop ID is not a Wallpaper Engine item (AppID {app_id})"
+            )),
+        });
+    }
+
+    let id = detail
+        .get("publishedfileid")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let title = detail
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Untitled")
+        .trim()
+        .to_string();
+    let description = detail
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(240)
+        .collect::<String>();
+    let raw_preview = detail
+        .get("preview_url")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let preview_url = if raw_preview.is_empty() {
+        String::new()
+    } else if raw_preview.contains('?') {
+        raw_preview.to_string()
+    } else {
+        format!(
+            "{raw_preview}?imw=512&imh=288&ima=fit&impolicy=Letterbox&imcolor=%23000000&letterbox=false"
+        )
+    };
+    let file_size_bytes = detail
+        .get("file_size")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .unwrap_or(0);
+    let subscriptions = detail
+        .get("subscriptions")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let mut tags = Vec::new();
+    let mut wallpaper_type = "Scene".to_string();
+    let mut resolution = None;
+    if let Some(arr) = detail.get("tags").and_then(Value::as_array) {
+        for t in arr {
+            let name = t
+                .get("tag")
+                .or_else(|| t.get("display_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if name.is_empty() {
+                continue;
+            }
+            match name {
+                "Scene" | "Video" | "Web" | "Application" => {
+                    wallpaper_type = name.to_string();
+                }
+                r if r.contains(" x ") || r.contains("4K") || r.contains("Dual") => {
+                    resolution = Some(r.to_string());
+                }
+                "Wallpaper" => {}
+                other => tags.push(other.to_string()),
+            }
+        }
+    }
+
+    let item = WorkshopItem {
+        installed: installed_ids.contains(&id),
+        id,
+        title,
+        description,
+        preview_url,
+        file_size_bytes,
+        subscriptions,
+        wallpaper_type,
+        resolution,
+        tags,
+    };
+    Ok(WorkshopPageResult {
+        query: query.clone(),
+        page: 1,
+        total_pages: 1,
+        total_count: 1,
+        items: vec![item],
+        error: None,
+    })
 }
 
 /// Launches a validated `steam://` or `https://` URI using Win32 `ShellExecuteW` so the
@@ -461,8 +670,7 @@ impl WorkshopFolderWatcher {
 }
 
 #[cfg(target_os = "linux")]
-fn https_get(host: &str, path: &str) -> Result<String, String> {
-    let mut body = Vec::with_capacity(128 * 1024);
+const fn steam_request<'a>(host: &'a str, path: &'a str, max_bytes: usize) -> crate::http::Get<'a> {
     crate::http::Get {
         host,
         path,
@@ -471,14 +679,32 @@ fn https_get(host: &str, path: &str) -> Result<String, String> {
             env!("CARGO_PKG_VERSION"),
             " (X11; Linux x86_64)"
         ),
-        max_bytes: 4 * 1024 * 1024,
+        max_bytes,
         allow_redirects: true,
     }
-    .stream(|chunk, _| {
-        body.extend_from_slice(chunk);
-        Ok(())
-    })
-    .map_err(|err| format!("Failed to reach Steam Workshop: {err}"))?;
+}
+
+#[cfg(target_os = "linux")]
+fn https_get(host: &str, path: &str) -> Result<String, String> {
+    let mut body = Vec::with_capacity(128 * 1024);
+    steam_request(host, path, 4 * 1024 * 1024)
+        .stream(|chunk, _| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        })
+        .map_err(|err| format!("Failed to reach Steam Workshop: {err}"))?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn https_post_form(host: &str, path: &str, form_body: &str) -> Result<String, String> {
+    let mut body = Vec::with_capacity(16 * 1024);
+    steam_request(host, path, 512 * 1024)
+        .post_form(form_body, |chunk, _| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        })
+        .map_err(|err| format!("Failed to reach Steam Workshop API: {err}"))?;
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
@@ -536,6 +762,105 @@ fn https_get(host: &str, path: &str) -> Result<String, String> {
     let mut body: Vec<u8> = Vec::with_capacity(128 * 1024);
     const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+    loop {
+        let mut avail: u32 = 0;
+        // SAFETY: Querying available buffered response bytes into local `avail`.
+        unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) }
+            .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
+        if avail == 0 {
+            break;
+        }
+        let to_read = (avail as usize).min(64 * 1024);
+        if body.len() + to_read > MAX_BODY_BYTES {
+            break;
+        }
+        let start = body.len();
+        body.resize(start + to_read, 0);
+        let mut read_now: u32 = 0;
+        // SAFETY: `body[start..]` has length `to_read` writable bytes.
+        unsafe {
+            WinHttpReadData(
+                request.0,
+                body[start..].as_mut_ptr().cast(),
+                to_read as u32,
+                &mut read_now,
+            )
+        }
+        .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
+        body.truncate(start + read_now as usize);
+        if read_now == 0 {
+            break;
+        }
+    }
+
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+#[cfg(windows)]
+fn https_post_form(host: &str, path: &str, form_body: &str) -> Result<String, String> {
+    let ua = encode_wide(concat!(
+        "frame-rust/",
+        env!("CARGO_PKG_VERSION"),
+        " (Windows NT 10.0; Win64; x64)"
+    ));
+    let host_w = encode_wide(host);
+    let verb_w = encode_wide("POST");
+    let path_w = encode_wide(path);
+    let headers_w = encode_wide("Content-Type: application/x-www-form-urlencoded\r\n");
+
+    // SAFETY: Standard WinHTTP session -> connection -> HTTPS POST lifecycle wrapped in RAII guards.
+    let session = OwnedWinHttp::new(unsafe {
+        WinHttpOpen(
+            PCWSTR::from_raw(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    })
+    .ok_or_else(|| "WinHttpOpen failed".to_string())?;
+
+    // SAFETY: `session.0` is a valid WinHTTP session handle and `host_w` is NUL-terminated UTF-16.
+    let connect = OwnedWinHttp::new(unsafe {
+        WinHttpConnect(session.0, PCWSTR::from_raw(host_w.as_ptr()), 443, 0)
+    })
+    .ok_or_else(|| format!("WinHttpConnect({host}) failed"))?;
+
+    // SAFETY: `connect.0` is a valid WinHTTP connection handle; using HTTPS (`WINHTTP_FLAG_SECURE`).
+    let request = OwnedWinHttp::new(unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            PCWSTR::from_raw(verb_w.as_ptr()),
+            PCWSTR::from_raw(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    })
+    .ok_or_else(|| "WinHttpOpenRequest failed".to_string())?;
+
+    let body_bytes = form_body.as_bytes();
+    let header_slice = &headers_w[..headers_w.len().saturating_sub(1)];
+    // SAFETY: Sending a valid UTF-8 form body with matching byte length and valid UTF-16 header slice.
+    unsafe {
+        WinHttpSendRequest(
+            request.0,
+            Some(header_slice),
+            Some(body_bytes.as_ptr().cast()),
+            body_bytes.len() as u32,
+            body_bytes.len() as u32,
+            0,
+        )
+    }
+    .map_err(|e| format!("Failed to reach Steam Workshop API: {e}"))?;
+
+    // SAFETY: Waiting for response headers on our sent request handle.
+    unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }
+        .map_err(|e| format!("Steam Workshop API response error: {e}"))?;
+
+    let mut body: Vec<u8> = Vec::with_capacity(16 * 1024);
+    const MAX_BODY_BYTES: usize = 512 * 1024;
     loop {
         let mut avail: u32 = 0;
         // SAFETY: Querying available buffered response bytes into local `avail`.
@@ -931,5 +1256,50 @@ mod tests {
         assert!(watcher.poll_newly_subscribed().is_empty());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extracts_workshop_id_from_plain_digits_and_steam_urls() {
+        assert_eq!(
+            extract_workshop_id_query("3493548690").as_deref(),
+            Some("3493548690")
+        );
+        assert_eq!(
+            extract_workshop_id_query(
+                "https://steamcommunity.com/sharedfiles/filedetails/?id=3493548690&searchtext=foo"
+            )
+            .as_deref(),
+            Some("3493548690")
+        );
+        assert_eq!(
+            extract_workshop_id_query("steam://url/CommunityFilePage/3493548690").as_deref(),
+            Some("3493548690")
+        );
+        assert_eq!(extract_workshop_id_query("cyberpunk 2077"), None);
+        assert_eq!(extract_workshop_id_query("4k"), None);
+    }
+
+    #[test]
+    fn parses_steam_published_file_details_json_for_direct_id_lookup() {
+        let sample = r#"{"response":{"result":1,"resultcount":1,"publishedfiledetails":[{"publishedfileid":"3493548690","result":1,"consumer_app_id":431960,"title":"Nikke cinderella","description":"Test desc","preview_url":"https://images.steamusercontent.com/ugc/1/2/","file_size":"10228307","subscriptions":8956,"tags":[{"tag":"Wallpaper"},{"tag":"Scene"},{"tag":"3840 x 2160"},{"tag":"Anime"}]}]}}"#;
+        let q = WorkshopQuery {
+            sort: "trend".into(),
+            search: "3493548690".into(),
+            wallpaper_type: String::new(),
+            age_rating: "Everyone".into(),
+            required_tags: Vec::new(),
+            hide_anime: false,
+            page: 1,
+        };
+        let mut installed = BTreeSet::new();
+        installed.insert("3493548690".to_string());
+        let res = parse_published_file_details_json(sample, &q, &installed).unwrap();
+        assert_eq!(res.total_count, 1);
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].id, "3493548690");
+        assert_eq!(res.items[0].title, "Nikke cinderella");
+        assert_eq!(res.items[0].wallpaper_type, "Scene");
+        assert_eq!(res.items[0].resolution.as_deref(), Some("3840 x 2160"));
+        assert!(res.items[0].installed);
     }
 }

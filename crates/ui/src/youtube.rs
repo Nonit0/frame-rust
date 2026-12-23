@@ -936,12 +936,12 @@ fn summarize_ytdlp_error(stderr: &str) -> String {
     if low.contains("video unavailable") || low.contains("removed") {
         return "This YouTube video is unavailable or has been removed.".to_string();
     }
+    if low.contains("confirm your age") {
+        return "Age-restricted videos require sign-in and are not supported.".to_string();
+    }
     if low.contains("sign in to confirm") || low.contains("bot") {
         return "YouTube requested bot verification. Try again later or update your external yt-dlp."
             .to_string();
-    }
-    if low.contains("age") && low.contains("confirm") {
-        return "Age-restricted videos require sign-in and are not supported.".to_string();
     }
     if last_err.is_empty() {
         return "yt-dlp failed. Make sure yt-dlp is up to date and the URL is accessible."
@@ -1020,5 +1020,9 @@ mod tests {
                 .contains("bot verification")
         );
         assert!(summarize_ytdlp_error("ERROR: Video unavailable").contains("unavailable"));
+        assert!(
+            summarize_ytdlp_error("ERROR: [youtube] x: Sign in to confirm your age. This video")
+                .contains("Age-restricted")
+        );
     }
 }

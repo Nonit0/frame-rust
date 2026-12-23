@@ -903,8 +903,11 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
             .unwrap_or_default();
     let display_ov = saved_settings.display_override_for_path(Path::new(input));
+    // Only WebView2 takes a CSS filter / transform. libmpv gets the same settings as its own properties.
     #[cfg(windows)]
     let css_filter = display_ov.to_css_filter();
+    #[cfg(windows)]
+    let css_transform = display_ov.to_css_transform();
     let pause_policy = if has_flag(flag_args, "--no-pause") || synthetic {
         PausePolicy::disabled()
     } else {
@@ -932,6 +935,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             volume,
             speed,
             css_filter,
+            css_transform,
             composition_hint,
             pause_policy,
             watch_other_audio,
@@ -947,13 +951,17 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mpv_lib = MpvLibrary::load(mpv_dll).map_err(|e| e.to_string())?;
     let stop = install_ctrlc_flag()?;
 
+    // Keep `libmpv` windows visible from creation (`start_hidden: false`): `vo=gpu-next` +
+    // `d3d11-flip=yes` can stall/freeze on NVIDIA drivers when attached to an initially hidden
+    // embedded HWND and revealed later (#91). The UI supervisor terminates any displaced worker
+    // before spawning a new `libmpv` worker so there is no overlap flash.
     let mut host = DesktopHost::new(DesktopHostConfig {
         composition_hint,
         pause_policy,
         enable_raw_mouse_input: false,
         synthetic_host: synthetic,
         target_monitor: parse_str_flag(flag_args, "--monitor").map(str::to_string),
-        start_hidden: ready_event.is_some(),
+        start_hidden: cfg!(target_os = "linux") && ready_event.is_some(),
         span_all_monitors: span_all,
     })
     .map_err(|e| e.to_string())?;
@@ -980,6 +988,8 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         saturation: ((display_ov.saturation - 1.0) * 100.0) as f64,
         hue: (display_ov.hue / 1.8) as f64,
         gamma: ((display_ov.gamma - 1.0) * 100.0) as f64,
+        flip_x: display_ov.flip_x,
+        flip_y: display_ov.flip_y,
         loop_file: true,
         d3d11_adapter,
         ..VideoPlayerConfig::default()
@@ -1016,10 +1026,27 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         scale_mode,
     );
 
-    if ready_event.is_some() {
+    if cfg!(target_os = "linux") && ready_event.is_some() {
         host.reveal_windows();
     }
     if let Some(ev) = ready_event.as_deref() {
+        // Wait for mpv to configure its video output and decode the first frame before signaling
+        // readiness so the UI only shows "Applied" once playback is live (#91/#86).
+        let wait_start = Instant::now();
+        while !stop.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(3) {
+            let _ = host.poll_events(false);
+            let mut all_ready = !players.is_empty();
+            for player in players.values() {
+                let _ = player.drain_events();
+                if !player.is_video_ready() {
+                    all_ready = false;
+                }
+            }
+            if all_ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
         frame_desktop_host::signal_named_event(ev);
     }
     frame_desktop_host::lower_process_priority_below_normal();
@@ -1148,6 +1175,7 @@ fn run_media_with_builtin_webview(
     volume: f64,
     speed: f64,
     css_filter: Option<String>,
+    css_transform: Option<String>,
     composition_hint: SurfaceCompositionHint,
     pause_policy: PausePolicy,
     watch_other_audio: bool,
@@ -1188,6 +1216,7 @@ fn run_media_with_builtin_webview(
             volume: vol_norm,
             speed,
             css_filter: css_filter.clone(),
+            css_transform: css_transform.clone(),
         };
         let view =
             frame_web::MediaWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
@@ -1204,6 +1233,16 @@ fn run_media_with_builtin_webview(
     );
 
     if let Some(ev) = ready_event {
+        // Wait for WebView2 to load and paint the first image/GIF/video frame before revealing
+        // the hidden HWND so switching/flipping never flashes an unpainted white surface.
+        let wait_start = Instant::now();
+        while !stop.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_millis(2000) {
+            let _ = host.poll_events(false);
+            if !views.is_empty() && views.values().all(frame_web::MediaWallpaperView::is_ready) {
+                break;
+            }
+            host.wait_for_events(15);
+        }
         host.reveal_windows();
         frame_desktop_host::signal_named_event(ev);
     }
@@ -1249,6 +1288,7 @@ fn run_media_with_builtin_webview(
                         volume: vol_norm,
                         speed,
                         css_filter: css_filter.clone(),
+                        css_transform: css_transform.clone(),
                     };
                     if let Ok(view) = frame_web::MediaWallpaperView::build_for_window(win, cfg) {
                         views.insert(dev.clone(), view);

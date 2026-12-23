@@ -6,7 +6,7 @@
 //! Scene, Video, Web, or Application wallpapers on each display simultaneously with 100%
 //! crash isolation and zero leaked processes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -23,7 +23,9 @@ use crate::process::{
 };
 use crate::static_wallpaper::StaticWallpaperSyncer;
 
-const RETIRING_WORKER_MAX_WAIT: Duration = Duration::from_secs(12);
+/// Generous upper bound before retiring an un-signaled previous worker (prevents premature
+/// desktop blanks on heavy scenes while still guarding against hung workers, #86).
+const RETIRING_WORKER_MAX_WAIT: Duration = Duration::from_secs(60);
 
 /// Serializable playback status pushed to the desktop UI.
 #[derive(Debug, Clone, Serialize)]
@@ -63,12 +65,17 @@ struct WorkerSlot {
     title: String,
     child: Option<Child>,
     telemetry: SharedTelemetry,
+    ready_event: Option<ReadyEvent>,
+    ready_signaled: bool,
+    announce_ready: bool,
 }
 
 struct RetiringWorker {
     child: Child,
     monitor_key: String,
-    ready_event: Option<ReadyEvent>,
+    wallpaper_path: PathBuf,
+    title: String,
+    telemetry: SharedTelemetry,
     started_at: Instant,
 }
 
@@ -78,6 +85,7 @@ pub struct WallpaperSupervisor {
     job: Option<WorkerJob>,
     workers: BTreeMap<String, WorkerSlot>,
     retiring: Vec<RetiringWorker>,
+    ready_titles: Vec<String>,
     completed_network_bytes: u64,
     next_event_seq: u64,
     paused: bool,
@@ -101,6 +109,7 @@ impl WallpaperSupervisor {
             job,
             workers: BTreeMap::new(),
             retiring: Vec::new(),
+            ready_titles: Vec::new(),
             completed_network_bytes: 0,
             next_event_seq: 1,
             paused: false,
@@ -141,53 +150,68 @@ impl WallpaperSupervisor {
         self.paused = false;
         self.last_error = None;
 
-        // Collect previously active children so they stay visible on the desktop while the
+        // Collect previously active slots so they can stay visible on the desktop while the
         // new worker initializes, then retire cleanly the instant frame 1 signals readiness.
-        let mut old_children: Vec<Child> = Vec::new();
+        // Exception (#91): libmpv (`vo=gpu-next`, `d3d11-flip=yes`) can freeze on NVIDIA when two
+        // video workers overlap on the same monitor HWND and the older one is abruptly killed.
+        // For video/stream switches we terminate displaced workers cleanly *before* spawning.
+        let mut displaced_slots: Vec<WorkerSlot> = Vec::new();
         let mut flushed_bytes: u64 = 0;
         if key == "default" {
-            for (_, mut slot) in std::mem::take(&mut self.workers) {
+            for (_, slot) in std::mem::take(&mut self.workers) {
                 flushed_bytes = flushed_bytes.saturating_add(take_slot_bytes(&slot.telemetry));
-                if let Some(c) = slot.child.take() {
-                    old_children.push(c);
+                if slot.child.is_some() {
+                    displaced_slots.push(slot);
                 }
             }
         } else {
-            if let Some(mut old_default) = self.workers.remove("default") {
+            if let Some(old_default) = self.workers.remove("default") {
                 flushed_bytes =
                     flushed_bytes.saturating_add(take_slot_bytes(&old_default.telemetry));
-                if let Some(c) = old_default.child.take() {
-                    old_children.push(c);
+                if old_default.child.is_some() {
+                    displaced_slots.push(old_default);
                 }
             }
-            if let Some(mut old_slot) = self.workers.remove(&key) {
+            if let Some(old_slot) = self.workers.remove(&key) {
                 flushed_bytes = flushed_bytes.saturating_add(take_slot_bytes(&old_slot.telemetry));
-                if let Some(c) = old_slot.child.take() {
-                    old_children.push(c);
+                if old_slot.child.is_some() {
+                    displaced_slots.push(old_slot);
                 }
             }
         }
         self.completed_network_bytes = self.completed_network_bytes.saturating_add(flushed_bytes);
 
-        // Only attach an overlap ready-event when there is at least one previous worker to retire.
-        let (event_name, ready_event) = if old_children.is_empty() {
-            (None, None)
-        } else {
-            let seq = self.next_event_seq;
-            self.next_event_seq = self.next_event_seq.wrapping_add(1);
-            let ev = ReadyEvent::create(&format!("ready-{}-{seq}", std::process::id()));
-            (ev.as_ref().map(|e| e.name().to_owned()), ev)
-        };
+        // The freeze is in the Windows graphics stack; elsewhere the old worker stays for a gapless
+        // change.
+        let avoid_overlap = cfg!(windows)
+            && (is_mpv_video_wallpaper(&wallpaper_path)
+                || displaced_slots
+                    .iter()
+                    .any(|s| is_mpv_video_wallpaper(&s.wallpaper_path)));
+
+        if avoid_overlap {
+            // Stop any displaced or already-retiring overlapping workers before spawning libmpv
+            // so its D3D11 flip swapchain initializes on a completely clean monitor surface (#91).
+            self.terminate_retiring_children(&key);
+            for mut old in displaced_slots.drain(..) {
+                terminate_slot(&mut old);
+            }
+        }
+
+        // Always attach a ready-event so we know the exact moment frame 1 is presented (#86).
+        let seq = self.next_event_seq;
+        self.next_event_seq = self.next_event_seq.wrapping_add(1);
+        let ready_event = ReadyEvent::create(&format!("ready-{}-{seq}", std::process::id()));
+        let event_arg = ready_event.as_ref().map(ReadyEvent::name);
 
         let (child, telemetry) =
-            match self.spawn_worker_process(&key, &wallpaper_path, settings, event_name.as_deref())
-            {
+            match self.spawn_worker_process(&key, &wallpaper_path, settings, event_arg) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    // New spawn failed immediately: tear down displaced workers cleanly.
-                    for mut c in old_children {
-                        let _ = c.kill();
-                        let _ = c.wait();
+                    // Restore displaced slots if spawn failed immediately so the user keeps their
+                    // previous live wallpaper instead of a blank screen (#86).
+                    for old in displaced_slots {
+                        self.workers.insert(old.monitor_key.clone(), old);
                     }
                     return Err(err);
                 }
@@ -196,21 +220,25 @@ impl WallpaperSupervisor {
         // Keep at most the latest displaced worker(s) overlapping on this display; kill any older
         // stale retiring ones, but leave other displays' hand-offs running.
         self.terminate_retiring_children(&key);
-        if !old_children.is_empty() {
-            let mut ready_opt = ready_event;
+        if !displaced_slots.is_empty() {
             let now = Instant::now();
-            for c in old_children {
-                self.retiring.push(RetiringWorker {
-                    child: c,
-                    monitor_key: key.clone(),
-                    ready_event: ready_opt.take(),
-                    started_at: now,
-                });
+            for mut old in displaced_slots {
+                if let Some(c) = old.child.take() {
+                    self.retiring.push(RetiringWorker {
+                        child: c,
+                        monitor_key: key.clone(),
+                        wallpaper_path: old.wallpaper_path,
+                        title: old.title,
+                        telemetry: old.telemetry,
+                        started_at: now,
+                    });
+                }
             }
         }
 
         let sync_key = key.clone();
         let sync_path = wallpaper_path.clone();
+        let ready_signaled = ready_event.is_none();
         self.workers.insert(
             key.clone(),
             WorkerSlot {
@@ -219,6 +247,9 @@ impl WallpaperSupervisor {
                 title: resolved_title,
                 child: Some(child),
                 telemetry,
+                ready_event,
+                ready_signaled,
+                announce_ready: true,
             },
         );
         if settings.sync_windows_wallpaper || settings.sync_windows_lockscreen {
@@ -334,6 +365,9 @@ impl WallpaperSupervisor {
                 if let Some(slot) = self.workers.get_mut(&key) {
                     slot.child = Some(child);
                     slot.telemetry = telemetry;
+                    slot.ready_event = None;
+                    slot.ready_signaled = true;
+                    slot.announce_ready = false;
                 }
             }
             Ok(())
@@ -444,17 +478,47 @@ impl WallpaperSupervisor {
         !self.retiring.is_empty()
     }
 
-    /// Polls liveness of all active worker children and retires overlap-hotswap workers once the
-    /// replacement signals readiness; returns `true` if any active worker exited.
+    /// Returns `true` while any active worker has not yet signaled frame-1 readiness.
+    #[must_use]
+    pub fn has_pending_ready(&self) -> bool {
+        self.workers
+            .values()
+            .any(|s| s.child.is_some() && !s.ready_signaled)
+    }
+
+    /// Drains titles of workers that finished presenting frame 1 since the last check (#86).
+    pub fn take_ready_titles(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ready_titles)
+    }
+
+    /// Polls liveness and frame-1 readiness of all active worker children, retiring overlap-hotswap
+    /// workers once their replacement signals readiness (or restoring a displaced worker if the
+    /// replacement crashes before frame 1, #86). Returns `true` if any state changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        for slot in self.workers.values_mut() {
+        let mut failed_before_ready: Vec<String> = Vec::new();
+        for (mon_key, slot) in &mut self.workers {
             let Some(child) = slot.child.as_mut() else {
                 continue;
             };
+            if !slot.ready_signaled
+                && slot
+                    .ready_event
+                    .as_ref()
+                    .is_some_and(ReadyEvent::is_signaled)
+            {
+                slot.ready_signaled = true;
+                slot.ready_event = None;
+                if slot.announce_ready {
+                    slot.announce_ready = false;
+                    self.ready_titles.push(slot.title.clone());
+                }
+                changed = true;
+            }
             match child.try_wait() {
                 Ok(Some(exit)) => {
                     slot.child = None;
+                    slot.ready_event = None;
                     self.completed_network_bytes = self
                         .completed_network_bytes
                         .saturating_add(take_slot_bytes(&slot.telemetry));
@@ -469,14 +533,48 @@ impl WallpaperSupervisor {
                             "wallpaper worker failed: {msg}"
                         );
                         self.last_error = Some(msg);
+                        if !slot.ready_signaled {
+                            failed_before_ready.push(mon_key.clone());
+                        }
                     }
                     changed = true;
                 }
                 Ok(None) => {}
                 Err(e) => {
                     slot.child = None;
+                    slot.ready_event = None;
                     self.last_error = Some(format!("Failed to poll worker process: {e}"));
+                    if !slot.ready_signaled {
+                        failed_before_ready.push(mon_key.clone());
+                    }
                     changed = true;
+                }
+            }
+        }
+        // Roll back to the still-running previous worker if the replacement crashed before frame 1.
+        for key in failed_before_ready {
+            if let Some(pos) = self.retiring.iter().position(|r| r.monitor_key == key) {
+                let mut prev = self.retiring.swap_remove(pos);
+                let alive = matches!(prev.child.try_wait(), Ok(None));
+                if alive {
+                    tracing::warn!(
+                        monitor = %key,
+                        restored = %prev.title,
+                        "replacement worker failed before frame 1; restoring previous wallpaper worker"
+                    );
+                    self.workers.insert(
+                        key.clone(),
+                        WorkerSlot {
+                            monitor_key: key,
+                            wallpaper_path: prev.wallpaper_path,
+                            title: prev.title,
+                            child: Some(prev.child),
+                            telemetry: prev.telemetry,
+                            ready_event: None,
+                            ready_signaled: true,
+                            announce_ready: false,
+                        },
+                    );
                 }
             }
         }
@@ -488,23 +586,16 @@ impl WallpaperSupervisor {
         if self.retiring.is_empty() {
             return;
         }
-        // Only one worker displaced by a replacement holds its ready event, so match by display key.
-        let ready_keys: BTreeSet<String> = self
-            .retiring
-            .iter()
-            .filter(|r| r.ready_event.as_ref().is_some_and(ReadyEvent::is_signaled))
-            .map(|r| r.monitor_key.clone())
-            .collect();
         let mut idx = 0;
         while idx < self.retiring.len() {
             let r = &mut self.retiring[idx];
-            let replacement_gone = self
-                .workers
-                .get(&r.monitor_key)
-                .is_none_or(|s| s.child.is_none());
+            let slot = self.workers.get(&r.monitor_key);
+            let replacement_gone = slot.is_none_or(|s| s.child.is_none());
+            let ready = slot.is_some_and(|s| {
+                s.ready_signaled || s.ready_event.as_ref().is_some_and(ReadyEvent::is_signaled)
+            });
             let timed_out = r.started_at.elapsed() >= RETIRING_WORKER_MAX_WAIT;
             let already_exited = matches!(r.child.try_wait(), Ok(Some(_)) | Err(_));
-            let ready = ready_keys.contains(&r.monitor_key);
             if already_exited || ready || replacement_gone || timed_out {
                 let mut retired = self.retiring.swap_remove(idx);
                 if !already_exited {
@@ -791,19 +882,66 @@ fn read_last_worker_error_line() -> Option<String> {
         .find(|l| !l.is_empty())
         .map(|line| {
             let trimmed = line.strip_prefix("Error:").unwrap_or(line).trim();
-            if trimmed.len() > 160 {
-                format!("{}…", &trimmed[..157])
-            } else {
-                trimmed.to_string()
-            }
+            shorten_error_line(trimmed)
         })
 }
 
+/// Cuts an error line longer than 160 bytes to at most 157, never inside a character.
+fn shorten_error_line(line: &str) -> String {
+    if line.len() <= 160 {
+        return line.to_string();
+    }
+    let end = (0..=157).rfind(|&i| line.is_char_boundary(i)).unwrap_or(0);
+    format!("{}…", &line[..end])
+}
+
 fn terminate_slot(slot: &mut WorkerSlot) {
+    slot.ready_event = None;
     if let Some(mut child) = slot.child.take() {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+/// Returns `true` when `path` resolves to a `libmpv` video or stream wallpaper (excluding static
+/// images and GIFs handled by the built-in media view). Used to avoid overlapping two concurrent
+/// `libmpv` `d3d11-flip` swapchains on the same monitor HWND (#91).
+fn is_mpv_video_wallpaper(path: &Path) -> bool {
+    fn is_video_ext(p: &Path) -> bool {
+        p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "wmv"
+            )
+        })
+    }
+
+    if frame_scene::is_stream_wallpaper_dir(path)
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(frame_scene::STREAM_MANIFEST_FILE))
+    {
+        return true;
+    }
+    if path.is_file() {
+        return is_video_ext(path);
+    }
+    if path.is_dir() {
+        if let Some(proj) = frame_scene::WallpaperProject::load_or_infer_from_dir(path) {
+            if proj.wallpaper_type() == frame_scene::WallpaperType::Video {
+                return proj
+                    .resolve_entry_path(path)
+                    .map(|p| is_video_ext(&p))
+                    .unwrap_or(true);
+            }
+            return false;
+        }
+        return std::fs::read_dir(path)
+            .ok()
+            .is_some_and(|rd| rd.flatten().any(|e| is_video_ext(&e.path())));
+    }
+    is_video_ext(path)
 }
 
 impl Default for WallpaperSupervisor {
@@ -859,6 +997,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_error_lines_are_cut_at_a_character_boundary() {
+        assert_eq!(shorten_error_line("short"), "short");
+        let ascii = "a".repeat(200);
+        assert_eq!(shorten_error_line(&ascii), format!("{}…", &ascii[..157]));
+        // Byte 157 falls inside the two-byte letter.
+        let cyrillic = "ы".repeat(100);
+        assert_eq!(
+            shorten_error_line(&cyrillic),
+            format!("{}…", "ы".repeat(78))
+        );
+    }
+
+    #[test]
     fn supervisor_initializes_job_object_and_reports_stopped_status() {
         let sup = WallpaperSupervisor::new();
         let settings = AppSettings::default();
@@ -890,21 +1041,26 @@ mod tests {
     fn supervisor_mid_handoff(keys: &[&str]) -> WallpaperSupervisor {
         let mut sup = WallpaperSupervisor::new();
         for key in keys {
+            let name = format!("test-{}-{key}-{:p}", std::process::id(), &sup);
             sup.workers.insert(
                 key.to_string(),
                 WorkerSlot {
                     monitor_key: key.to_string(),
                     wallpaper_path: PathBuf::new(),
-                    title: String::new(),
+                    title: format!("New {key}"),
                     child: Some(idle_child()),
                     telemetry: Arc::new(Mutex::new(None)),
+                    ready_event: ReadyEvent::create(&name),
+                    ready_signaled: false,
+                    announce_ready: true,
                 },
             );
-            let name = format!("test-{}-{key}-{:p}", std::process::id(), &sup);
             sup.retiring.push(RetiringWorker {
                 child: idle_child(),
                 monitor_key: key.to_string(),
-                ready_event: ReadyEvent::create(&name),
+                wallpaper_path: PathBuf::from(format!("old-{key}")),
+                title: format!("Old {key}"),
+                telemetry: Arc::new(Mutex::new(None)),
                 started_at: Instant::now(),
             });
         }
@@ -919,14 +1075,17 @@ mod tests {
     }
 
     #[test]
-    fn ready_signal_retires_only_its_own_display() {
+    fn ready_signal_retires_only_its_own_display_and_reports_ready_title() {
         let mut sup = supervisor_mid_handoff(&["D1", "D2"]);
-        sup.poll_retiring();
+        assert!(!sup.poll());
         assert_eq!(retiring_keys(&sup), ["D1", "D2"]);
-        let event = sup.retiring[0].ready_event.as_ref().expect("event");
+        assert!(sup.take_ready_titles().is_empty());
+
+        let event = sup.workers["D1"].ready_event.as_ref().expect("event");
         frame_desktop_host::signal_named_event(event.name());
-        sup.poll_retiring();
+        assert!(sup.poll());
         assert_eq!(retiring_keys(&sup), ["D2"]);
+        assert_eq!(sup.take_ready_titles(), ["New D1"]);
     }
 
     #[test]
@@ -936,5 +1095,27 @@ mod tests {
         assert_eq!(retiring_keys(&sup), ["D1"]);
         sup.terminate_retiring_children("default");
         assert!(sup.retiring.is_empty());
+    }
+
+    #[test]
+    fn retiring_worker_stays_alive_past_12s_while_replacement_is_still_loading() {
+        let mut sup = supervisor_mid_handoff(&["D1"]);
+        sup.retiring[0].started_at = Instant::now() - Duration::from_secs(20);
+        sup.poll_retiring();
+        assert_eq!(
+            retiring_keys(&sup),
+            ["D1"],
+            "retiring worker must not be killed at 20s while replacement is still alive"
+        );
+    }
+
+    #[test]
+    fn mpv_video_detection_identifies_video_files_and_excludes_images() {
+        assert!(is_mpv_video_wallpaper(Path::new("clip.mp4")));
+        assert!(is_mpv_video_wallpaper(Path::new("loop.WEBM")));
+        assert!(is_mpv_video_wallpaper(Path::new("movie.mkv")));
+        assert!(!is_mpv_video_wallpaper(Path::new("photo.png")));
+        assert!(!is_mpv_video_wallpaper(Path::new("anim.gif")));
+        assert!(!is_mpv_video_wallpaper(Path::new("scene.pkg")));
     }
 }

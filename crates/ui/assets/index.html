@@ -164,7 +164,7 @@
         <section class="library-pane">
           <div class="command-bar">
             <div class="we-search">
-              <input type="text" id="search-input" placeholder="Search wallpapers  (/)" data-i18n-placeholder="library.searchPlaceholder" autocomplete="off" spellcheck="false" />
+              <input type="text" id="search-input" placeholder="Search wallpapers or ID  (/)" data-i18n-placeholder="library.searchPlaceholder" autocomplete="off" spellcheck="false" />
               <button class="search-clear" id="search-clear" title="Clear" data-i18n-title="common.clear" hidden>&times;</button>
               <svg class="search-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
                 <circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L13.8 13.8" stroke-linecap="round"/>
@@ -344,6 +344,19 @@
                     <span class="mono-val" id="wp-speed-val">1.00×</span>
                   </div>
                 </div>
+                <div class="prop-row" id="wp-flip-row">
+                  <div class="prop-label" data-i18n="inspector.flip">Flip / Mirror</div>
+                  <div class="wp-flip-checks">
+                    <label class="we-check inline-check">
+                      <input type="checkbox" id="wp-flip-x" />
+                      <span data-i18n="inspector.flipHorizontal">Horizontal</span>
+                    </label>
+                    <label class="we-check inline-check">
+                      <input type="checkbox" id="wp-flip-y" />
+                      <span data-i18n="inspector.flipVertical">Vertical</span>
+                    </label>
+                  </div>
+                </div>
               </div>
 
               <details class="wp-color-card" id="wp-color-card" hidden>
@@ -425,7 +438,7 @@
             </div>
 
             <div class="we-search" id="ws-search-wrap">
-              <input type="text" id="ws-search-input" placeholder="Search Steam Workshop…" data-i18n-placeholder="discover.searchWorkshopPlaceholder" autocomplete="off" spellcheck="false" />
+              <input type="text" id="ws-search-input" placeholder="Search Steam Workshop or paste ID…" data-i18n-placeholder="discover.searchWorkshopPlaceholder" autocomplete="off" spellcheck="false" />
               <button class="search-clear" id="ws-search-clear" title="Clear" data-i18n-title="common.clear" hidden>&times;</button>
               <svg class="search-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
                 <circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L13.8 13.8" stroke-linecap="round"/>
@@ -563,8 +576,8 @@
               <h2 class="insp-title" id="ws-insp-title" data-i18n="workshop.itemTitle">Title</h2>
               <div class="insp-meta-row">
                 <span class="meta-chip" id="ws-insp-type" data-i18n="type.scene">Scene</span>
-                <span class="meta-chip" id="ws-insp-res" hidden>4K</span>
-                <span class="meta-chip" id="ws-insp-size">0 MB</span>
+                <span class="meta-chip" id="ws-insp-res" dir="auto" hidden>4K</span>
+                <span class="meta-chip" id="ws-insp-size" dir="auto">0 MB</span>
                 <span class="meta-chip" id="ws-insp-subs" data-i18n="workshop.subscribersPlaceholder">0 subs</span>
               </div>
             </div>
@@ -624,8 +637,8 @@
                 <div class="music-preview-right" id="music-prev-right">
                   <div class="music-prev-meta" id="music-prev-info">
                     <span class="music-prev-badge-row"><span class="music-prev-dot"></span><span class="music-prev-badge">NOW PLAYING · SPOTIFY</span></span>
-                    <strong class="music-prev-title">Ambient Track Title</strong>
-                    <span class="music-prev-artist">Artist Name</span>
+                    <strong class="music-prev-title" data-i18n="music.previewTrackTitle">Ambient Track Title</strong>
+                    <span class="music-prev-artist" data-i18n="music.previewArtistName">Artist Name</span>
                   </div>
                   <div class="music-prev-prog" id="music-prev-prog">
                     <div class="music-prev-bar"><span></span></div>
@@ -650,7 +663,7 @@
                 <strong data-i18n="music.sourceLabel">App Filter</strong>
                 <span data-i18n="music.sourceHint">Choose Spotify or Apple Music desktop apps, or Any App (includes browser players).</span>
               </div>
-              <div class="win-pivot" id="music-source-pivot" role="group" aria-label="Media source filter">
+              <div class="win-pivot" id="music-source-pivot" role="group" aria-label="Media source filter" data-i18n-aria-label="music.sourceLabel">
                 <button class="win-seg is-active" data-music-source="all" data-i18n="music.sourceAll">Any App</button>
                 <button class="win-seg" data-music-source="spotify">Spotify</button>
                 <button class="win-seg windows-only" data-music-source="apple_music">Apple Music</button>
@@ -687,7 +700,7 @@
                 <strong data-i18n="music.vizStyleLabel">Visualizer Style</strong>
                 <span data-i18n="music.vizStyleHint">Single-pass GPU SDF shader synced to system audio.</span>
               </div>
-              <div class="win-pivot" id="music-viz-style-pivot" role="group" aria-label="Visualizer style">
+              <div class="win-pivot" id="music-viz-style-pivot" role="group" aria-label="Visualizer style" data-i18n-aria-label="music.vizStyleLabel">
                 <button class="win-seg is-active" data-music-viz-style="bars" data-i18n="music.vizBars">Studio Capsules</button>
                 <button class="win-seg" data-music-viz-style="mirror" data-i18n="music.vizMirror">Mirror Pulse</button>
                 <button class="win-seg" data-music-viz-style="wave" data-i18n="music.vizWave">Silk Ribbon</button>
@@ -702,7 +715,7 @@
                 <strong data-i18n="music.backdropLabel">Backdrop Style</strong>
                 <span data-i18n="music.backdropHint">Liquid Blur spreads your cover's actual colors from a tiny 64×64 texture (zero per-frame blur). Minimal is lowest GPU.</span>
               </div>
-              <div class="win-pivot" id="music-backdrop-pivot" role="group" aria-label="Backdrop style">
+              <div class="win-pivot" id="music-backdrop-pivot" role="group" aria-label="Backdrop style" data-i18n-aria-label="music.backdropLabel">
                 <button class="win-seg is-active" data-music-backdrop="blur" data-i18n="music.backdropBlur">Liquid Blur</button>
                 <button class="win-seg" data-music-backdrop="gradient" data-i18n="music.backdropGradient">Ambient Mesh</button>
                 <button class="win-seg" data-music-backdrop="minimal" data-i18n="music.backdropMinimal">Minimal</button>
@@ -1363,6 +1376,8 @@
               </div>
               <select id="set-language" class="win-select">
                 <option value="en" data-i18n="language.en">English</option>
+                <option value="es" data-i18n="language.es">Español</option>
+                <option value="ar" data-i18n="language.ar">العربية</option>
                 <option value="tr" data-i18n="language.tr">Türkçe</option>
                 <option value="zh-CN" data-i18n="language.zhCn">简体中文</option>
               </select>
@@ -1504,52 +1519,52 @@
         <span id="footer-summary" data-i18n="status.loadingLibrary">Loading library…</span>
         <div class="statusbar-right">
           <span class="toast" id="toast" hidden></span>
-          <button type="button" class="net-pill" id="btn-net-monitor" aria-expanded="false" aria-controls="net-popover" title="Toggle Network Usage Monitor">
+          <button type="button" class="net-pill" id="btn-net-monitor" aria-expanded="false" aria-controls="net-popover" title="Toggle Network Usage Monitor" data-i18n-title="network.toggle">
             <span class="net-dot" id="net-dot"></span>
-            <span id="net-pill-text">Net: Idle</span>
+            <span id="net-pill-text" data-i18n="network.idlePill">Net: Idle</span>
           </button>
         </div>
       </footer>
 
       <!-- Live Network Usage Monitor Popover -->
-      <section class="net-popover" id="net-popover" hidden aria-label="Network Usage Monitor">
+      <section class="net-popover" id="net-popover" hidden aria-label="Network Usage Monitor" data-i18n-aria-label="network.title">
         <div class="net-pop-head">
           <div class="net-pop-title-wrap">
             <span class="net-dot" id="net-pop-dot"></span>
-            <span class="net-pop-title">Network Usage</span>
+            <span class="net-pop-title" data-i18n="network.title">Network Usage</span>
           </div>
           <div class="net-pop-actions">
-            <button type="button" class="net-pop-btn" id="btn-net-reset" title="Reset session counters">Reset</button>
-            <button type="button" class="net-pop-btn" id="btn-net-close" title="Close">&times;</button>
+            <button type="button" class="net-pop-btn" id="btn-net-reset" title="Reset session counters" data-i18n-title="network.resetTitle" data-i18n="common.reset">Reset</button>
+            <button type="button" class="net-pop-btn" id="btn-net-close" title="Close" data-i18n-title="common.close">&times;</button>
           </div>
         </div>
 
         <div class="net-stats-grid">
           <div class="net-stat">
-            <span class="net-stat-label">Download Rate</span>
+            <span class="net-stat-label" data-i18n="network.rate">Download Rate</span>
             <span class="net-stat-value" id="net-rate-val">0 KB/s</span>
             <span class="net-stat-sub" id="net-rate-mbps">0.0 Mbps</span>
           </div>
           <div class="net-stat">
-            <span class="net-stat-label">Peak Rate</span>
+            <span class="net-stat-label" data-i18n="network.peak">Peak Rate</span>
             <span class="net-stat-value" id="net-peak-val">0 KB/s</span>
             <span class="net-stat-sub" id="net-peak-mbps">0.0 Mbps</span>
           </div>
           <div class="net-stat">
-            <span class="net-stat-label">Active Stream</span>
+            <span class="net-stat-label" data-i18n="network.activeStream">Active Stream</span>
             <span class="net-stat-value" id="net-stream-total">0 MB</span>
-            <span class="net-stat-sub" id="net-stream-time">Idle</span>
+            <span class="net-stat-sub" id="net-stream-time" data-i18n="status.idle">Idle</span>
           </div>
           <div class="net-stat">
-            <span class="net-stat-label">Session Total</span>
+            <span class="net-stat-label" data-i18n="network.sessionTotal">Session Total</span>
             <span class="net-stat-value" id="net-session-total">0 MB</span>
-            <span class="net-stat-sub" id="net-dl-sub">Stream + downloads</span>
+            <span class="net-stat-sub" id="net-dl-sub" data-i18n="network.streamDownloads">Stream + downloads</span>
           </div>
         </div>
 
         <div class="net-chart-wrap">
           <div class="net-chart-head">
-            <span>Throughput (60s)</span>
+            <span data-i18n="network.throughput">Throughput (60s)</span>
             <span class="net-chart-max" id="net-chart-max">0 KB/s</span>
           </div>
           <svg class="net-sparkline" id="net-sparkline" viewBox="0 0 280 56" preserveAspectRatio="none" aria-hidden="true">

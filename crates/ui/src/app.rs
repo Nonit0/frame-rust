@@ -537,6 +537,8 @@ fn language_from_windows_lang_id(lang_id: u16) -> &'static str {
     match lang_id & 0x03ff {
         0x0004 => "zh-CN",
         0x001f => "tr",
+        0x000a => "es",
+        0x0001 => "ar",
         _ => "en",
     }
 }
@@ -557,6 +559,8 @@ fn language_from_locale(locale: &str) -> &'static str {
     match locale.split(['_', '.', '@']).next() {
         Some("zh") => "zh-CN",
         Some("tr") => "tr",
+        Some("es") => "es",
+        Some("ar") => "ar",
         _ => "en",
     }
 }
@@ -788,6 +792,7 @@ impl UiApp {
                         self.session = None;
                         trim_process_working_set();
                     } else {
+                        tracing::info!("window closed with close-to-tray off; exiting");
                         self.running = false;
                     }
                 }
@@ -1192,9 +1197,10 @@ impl UiApp {
                 }
             }
 
-            // 7. Poll background wallpaper worker liveness + periodic RAM telemetry while visible.
+            // 7. Poll background wallpaper worker liveness + frame-1 readiness (#86).
             if self.supervisor.poll() {
                 self.sync_tray_tooltip();
+                let ready_titles = self.supervisor.take_ready_titles();
                 let status = self.supervisor.status(&self.settings);
                 // If an auto-resumed worker fails right after Windows logon (e.g. Explorer
                 // `Progman` not ready yet or transient WebView2 lock), schedule a quiet retry.
@@ -1221,16 +1227,27 @@ impl UiApp {
                     );
                     self.pending_auto_resume =
                         Some((attempt, Instant::now() + Duration::from_millis(delay_ms)));
-                } else {
-                    let err_toast = status.last_error.map(|msg| UiToast {
+                } else if let Some(msg) = status.last_error {
+                    self.push_state_to_ui(Some(UiToast {
                         kind: "error".into(),
                         message: self.tr_ui_fmt(
                             "toast.wallpaperFailed",
                             "Wallpaper failed: {error}",
                             &[("error", msg.as_str())],
                         ),
-                    });
-                    self.push_state_to_ui(err_toast);
+                    }));
+                } else if !ready_titles.is_empty() {
+                    let joined = ready_titles.join(", ");
+                    self.push_state_to_ui(Some(UiToast {
+                        kind: "ok".into(),
+                        message: self.tr_ui_fmt(
+                            "toast.applied",
+                            "Applied {title}",
+                            &[("title", joined.as_str())],
+                        ),
+                    }));
+                } else {
+                    self.push_state_to_ui(None);
                 }
             } else if let Some((attempt, due)) = self.pending_auto_resume
                 && Instant::now() >= due
@@ -1277,15 +1294,16 @@ impl UiApp {
             // Event-driven Win32 wait: 0 ms latency for input/resize/minimize and duplicate-launch
             // single-instance activation, with near-0% idle CPU. Poll faster briefly during overlap
             // wallpaper hotswaps so the retiring worker exits within ~25 ms of frame 1.
-            let timeout_ms = if self.supervisor.has_retiring() {
-                25
-            } else if self.active_external_downloads > 0 || self.yt_task_active {
-                50
-            } else if self.session.is_none() && self.pending_auto_resume.is_none() {
-                1000
-            } else {
-                250
-            };
+            let timeout_ms =
+                if self.supervisor.has_retiring() || self.supervisor.has_pending_ready() {
+                    25
+                } else if self.active_external_downloads > 0 || self.yt_task_active {
+                    50
+                } else if self.session.is_none() && self.pending_auto_resume.is_none() {
+                    1000
+                } else {
+                    250
+                };
             let wake_handle = self
                 .single_instance
                 .as_ref()
@@ -1297,6 +1315,9 @@ impl UiApp {
                 }
             }
         }
+
+        // Without this line a log cannot tell a normal exit from the process being killed.
+        tracing::info!("event loop ended; shutting down");
 
         // Strict teardown order: cancel external subprocesses -> destroy WebView2 UI ->
         // unregister hotkeys -> remove tray -> stop workers -> release single-instance mutex.
@@ -1537,6 +1558,7 @@ impl UiApp {
                 self.push_state_to_ui(toast);
             }
             TrayCommand::Exit => {
+                tracing::info!("exit chosen from the tray menu");
                 self.running = false;
             }
         }
@@ -1551,6 +1573,8 @@ impl UiApp {
                 self.settings.language = match language.as_str() {
                     "zh-CN" => "zh-CN",
                     "tr" => "tr",
+                    "es" => "es",
+                    "ar" => "ar",
                     _ => "en",
                 }
                 .to_string();
@@ -1584,6 +1608,7 @@ impl UiApp {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| self.settings.resolved_default_monitor().to_string());
+                let mut save_res = Ok(());
                 if save_default.unwrap_or(true) {
                     if target_mon == "default" {
                         self.settings.monitors.clear();
@@ -1592,7 +1617,7 @@ impl UiApp {
                     }
                     self.settings
                         .set_monitor_wallpaper(target_mon.clone(), wp_path.clone());
-                    let _ = self.settings.save(&self.config_path);
+                    save_res = self.settings.save(&self.config_path);
                 }
                 let res = self.supervisor.apply_on_monitor(
                     &target_mon,
@@ -1601,16 +1626,17 @@ impl UiApp {
                     &self.settings,
                 );
                 self.sync_tray_tooltip();
-                let toast = match res {
+                // A wallpaper that runs but was not saved is gone after a restart: say so.
+                let toast = match res.and(save_res) {
                     Ok(()) => Some(UiToast {
-                        kind: "ok".into(),
+                        kind: "info".into(),
                         message: match title.as_deref() {
                             Some(title) => self.tr_ui_fmt(
-                                "toast.applied",
-                                "Applied {title}",
+                                "toast.starting",
+                                "Starting {title}…",
                                 &[("title", title)],
                             ),
-                            None => self.tr_ui("toast.appliedWallpaper", "Applied wallpaper"),
+                            None => self.tr_ui("toast.startingWallpaper", "Starting wallpaper…"),
                         },
                     }),
                     Err(e) => Some(UiToast {
@@ -1753,6 +1779,8 @@ impl UiApp {
                 brightness,
                 contrast,
                 gamma,
+                flip_x,
+                flip_y,
                 apply_now,
             } => {
                 let wp_path = PathBuf::from(&path);
@@ -1773,6 +1801,12 @@ impl UiApp {
                 }
                 if let Some(v) = gamma {
                     disp.gamma = v;
+                }
+                if let Some(v) = flip_x {
+                    disp.flip_x = v;
+                }
+                if let Some(v) = flip_y {
+                    disp.flip_y = v;
                 }
                 self.settings
                     .set_full_display_override_for_path(&wp_path, disp);
@@ -3211,6 +3245,8 @@ impl UiApp {
             item.brightness = disp.brightness;
             item.contrast = disp.contrast;
             item.gamma = disp.gamma;
+            item.flip_x = disp.flip_x;
+            item.flip_y = disp.flip_y;
         }
     }
 
@@ -3342,8 +3378,8 @@ impl UiApp {
             self.push_state_to_ui(Some(UiToast {
                 kind: "info".into(),
                 message: self.tr_ui_fmt(
-                    "toast.switchedTo",
-                    "Switched to {title}",
+                    "toast.switchingTo",
+                    "Switching to {title}…",
                     &[("title", &switched.join(", "))],
                 ),
             }));
@@ -3496,6 +3532,9 @@ mod tests {
         assert_eq!(language_from_windows_lang_id(0x0804), "zh-CN"); // Chinese (PRC)
         assert_eq!(language_from_windows_lang_id(0x0404), "zh-CN"); // Chinese (Taiwan)
         assert_eq!(language_from_windows_lang_id(0x041f), "tr"); // Turkish (Turkey)
+        assert_eq!(language_from_windows_lang_id(0x0c0a), "es"); // Spanish (Spain)
+        assert_eq!(language_from_windows_lang_id(0x240a), "es"); // Spanish (Colombia)
+        assert_eq!(language_from_windows_lang_id(0x080a), "es"); // Spanish (Mexico)
         assert_eq!(language_from_windows_lang_id(0x0409), "en"); // English (US)
         assert_eq!(language_from_windows_lang_id(0x0411), "en"); // Japanese
     }

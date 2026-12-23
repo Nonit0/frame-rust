@@ -206,8 +206,9 @@ pub fn build_preload_shim_js_with_options(
     initialDelivered: false,
     hasMouseMoveListener: false,
     hasMouseButtonListener: false,
-    lastMouseTarget: null,
-    lastButtonTarget: null,
+    hasElementMoveListener: false,
+    pressTarget: null,
+    pressValue: null,
     paused: false,
     muted: false,
     targetFps: 30,
@@ -351,22 +352,21 @@ pub fn build_preload_shim_js_with_options(
     }};
   }}
 
-  // Track mouse/pointer listeners and their registered targets so we never wake heavy SPA
-  // frameworks when a wallpaper ignores input, and so events bubble cleanly from the actual
-  // target element (`<canvas>`, `<div>`, `document.body`) up through `document` and `window`.
+  // Captured before the page can wrap it, for listeners of our own that must not count.
+  const __rawAddListener = EventTarget.prototype.addEventListener;
+
+  // Track mouse/pointer listeners so we never wake heavy SPA frameworks when a wallpaper
+  // ignores input.
   try {{
     const origAdd = EventTarget.prototype.addEventListener;
     EventTarget.prototype.addEventListener = function(type, listener, options) {{
       if (type === "mousemove" || type === "pointermove") {{
         state.hasMouseMoveListener = true;
-        if (this && this !== window && this !== document && this.nodeType === 1) {{
-          state.lastMouseTarget = this;
+        if (this && this.nodeType === 1) {{
+          state.hasElementMoveListener = true;
         }}
       }} else if (type === "mousedown" || type === "mouseup" || type === "click" || type === "pointerdown" || type === "pointerup") {{
         state.hasMouseButtonListener = true;
-        if (this && this !== window && this !== document && this.nodeType === 1) {{
-          state.lastButtonTarget = this;
-        }}
       }}
       return origAdd.call(this, type, listener, options);
     }};
@@ -517,6 +517,42 @@ pub fn build_preload_shim_js_with_options(
     setTimeout(deliverInitialProperties, 0);
   }});
 
+  // The element under the cursor, as a real click would find it (also inside open shadow roots).
+  function __elementAt(x, y) {{
+    let el = document.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {{
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }}
+    return el || document.body || document.documentElement;
+  }}
+
+  // Synthetic mouse events do not move a range input, so settings sliders are moved here.
+  function __dragRange(el, clientX) {{
+    if (!el || el.tagName !== "INPUT" || el.type !== "range" || el.disabled) return;
+    const rect = el.getBoundingClientRect();
+    if (!(rect.width > 0)) return;
+    const min = el.min === "" ? 0 : Number(el.min);
+    const max = el.max === "" ? 100 : Number(el.max);
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const before = el.value;
+    el.value = String(min + ratio * (max - min));
+    if (el.value !== before) el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+  }}
+
+  // A click on the desktop must never navigate the wallpaper away through a link.
+  function __clickWithoutNavigating(el, init) {{
+    const link = el.closest ? el.closest("a[href]") : null;
+    const href = link ? String(link.getAttribute("href")) : "";
+    const stay = link && !href.startsWith('#') && !href.startsWith('javascript:')
+      ? function(ev) {{ ev.preventDefault(); }}
+      : null;
+    if (stay) __rawAddListener.call(window, "click", stay);
+    el.dispatchEvent(new MouseEvent("click", init));
+    if (stay) window.removeEventListener("click", stay);
+  }}
+
   window.__frameBridge = {{
     deliverInitial: deliverInitialProperties,
     applyUserProperties: function(props) {{
@@ -645,15 +681,23 @@ pub fn build_preload_shim_js_with_options(
         || typeof window.onpointermove === "function"
         || typeof document.onpointermove === "function"
         || (document.body && (typeof document.body.onmousemove === "function" || typeof document.body.onpointermove === "function"));
-      if (!state.hasMouseMoveListener && !state.hasMouseButtonListener && !hasInline) {{
+      if (!state.hasMouseMoveListener && !state.hasMouseButtonListener && !hasInline && !state.pressTarget) {{
         return;
       }}
       const clientX = physX / __nativeDpr;
       const clientY = physY / __nativeDpr;
       const btns = Number(buttons) || 0;
-      const target = (state.lastMouseTarget && state.lastMouseTarget.isConnected)
-        ? state.lastMouseTarget
-        : (document.querySelector("canvas") || document.body || document);
+      // While the button is held, the pressed element keeps receiving the drag. Hit testing
+      // forces a layout, so plain hovering only pays for it when elements listen for moves.
+      let target;
+      if (btns && state.pressTarget && state.pressTarget.isConnected) {{
+        target = state.pressTarget;
+        __dragRange(target, clientX);
+      }} else if (state.hasElementMoveListener) {{
+        target = __elementAt(clientX, clientY);
+      }} else {{
+        target = document.querySelector("canvas") || document.body || document;
+      }}
       if (typeof PointerEvent === "function") {{
         target.dispatchEvent(new PointerEvent("pointermove", {{
           bubbles: true,
@@ -675,21 +719,17 @@ pub fn build_preload_shim_js_with_options(
       }}));
     }},
     dispatchMouseButton: function(physX, physY, isDown) {{
-      const hasInline = typeof window.onmousedown === "function"
-        || typeof document.onmousedown === "function"
-        || typeof window.onclick === "function"
-        || typeof document.onclick === "function"
-        || (document.body && (typeof document.body.onmousedown === "function" || typeof document.body.onclick === "function"));
-      if (!state.hasMouseButtonListener && !state.hasMouseMoveListener && !hasInline) {{
-        return;
-      }}
       const clientX = physX / __nativeDpr;
       const clientY = physY / __nativeDpr;
-      const target = (state.lastButtonTarget && state.lastButtonTarget.isConnected)
-        ? state.lastButtonTarget
-        : ((state.lastMouseTarget && state.lastMouseTarget.isConnected)
-            ? state.lastMouseTarget
-            : (document.querySelector("canvas") || document.body || document));
+      const hit = __elementAt(clientX, clientY);
+      const pressed = state.pressTarget && state.pressTarget.isConnected ? state.pressTarget : null;
+      const target = isDown ? hit : (pressed || hit);
+      if (isDown) {{
+        state.pressTarget = hit;
+        state.pressValue = hit.value;
+      }} else {{
+        state.pressTarget = null;
+      }}
       const btns = isDown ? 1 : 0;
       if (typeof PointerEvent === "function") {{
         target.dispatchEvent(new PointerEvent(isDown ? "pointerdown" : "pointerup", {{
@@ -712,15 +752,27 @@ pub fn build_preload_shim_js_with_options(
         clientX: clientX,
         clientY: clientY,
       }}));
-      if (!isDown) {{
-        target.dispatchEvent(new MouseEvent("click", {{
+      if (isDown) {{
+        __dragRange(target, clientX);
+        return;
+      }}
+      if (target.type === "range" && target.value !== state.pressValue) {{
+        target.dispatchEvent(new Event("change", {{ bubbles: true }}));
+      }}
+      // Like a browser: the click goes to the closest element holding both press and release.
+      let clicked = target;
+      while (clicked && clicked !== hit && !(clicked.contains && clicked.contains(hit))) {{
+        clicked = clicked.parentNode;
+      }}
+      if (clicked && clicked.dispatchEvent) {{
+        __clickWithoutNavigating(clicked, {{
           bubbles: true,
           cancelable: true,
           button: 0,
           buttons: 0,
           clientX: clientX,
           clientY: clientY,
-        }}));
+        }});
       }}
     }},
   }};
@@ -975,7 +1027,8 @@ mod tests {
         assert!(shim.contains("pointerup"));
         assert!(shim.contains("hasCrossOriginIframe"));
         assert!(shim.contains("crossOriginIframe"));
-        assert!(!shim.contains("elementFromPoint"));
+        // Events must reach what is under the cursor, not whatever registered a listener last.
+        assert!(shim.contains("elementFromPoint"));
 
         let samples = [0.25f32; 128];
         let audio_js = build_audio_dispatch_js(&samples);

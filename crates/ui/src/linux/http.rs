@@ -1,4 +1,4 @@
-//! HTTPS GET for the online sources, with the proxy settings of the environment.
+//! HTTPS requests for the online sources, with the proxy settings of the environment.
 
 use std::io::Read;
 use std::time::Duration;
@@ -19,6 +19,23 @@ impl Get<'_> {
     /// (0 when unknown).
     pub(crate) fn stream(
         &self,
+        on_chunk: impl FnMut(&[u8], u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.send(None, on_chunk)
+    }
+
+    /// Like [`stream`](Self::stream), but a POST with a URL-encoded form.
+    pub(crate) fn post_form(
+        &self,
+        form: &str,
+        on_chunk: impl FnMut(&[u8], u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.send(Some(form), on_chunk)
+    }
+
+    fn send(
+        &self,
+        form: Option<&str>,
         mut on_chunk: impl FnMut(&[u8], u64) -> Result<(), String>,
     ) -> Result<(), String> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -30,12 +47,21 @@ impl Get<'_> {
             .build()
             .into();
         let host = self.host;
-        let mut response = agent
-            .get(format!("https://{host}{}", self.path))
-            .header("User-Agent", self.user_agent)
-            .header("Accept", "application/json, */*")
-            .call()
-            .map_err(|err| format!("HTTP request to {host} failed: {err}"))?;
+        let url = format!("https://{host}{}", self.path);
+        let mut response = match form {
+            None => agent
+                .get(url)
+                .header("User-Agent", self.user_agent)
+                .header("Accept", "application/json, */*")
+                .call(),
+            Some(form) => agent
+                .post(url)
+                .header("User-Agent", self.user_agent)
+                .header("Accept", "application/json, */*")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .send(form),
+        }
+        .map_err(|err| format!("HTTP request to {host} failed: {err}"))?;
         let status = response.status().as_u16();
         if status == 429 {
             return Err(format!(

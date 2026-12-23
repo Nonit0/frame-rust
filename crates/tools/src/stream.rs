@@ -198,13 +198,15 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     let watch_other_audio = !base_muted && !synthetic && saved_settings.mute_on_other_audio;
 
     let _ = enable_per_monitor_dpi_awareness();
+    // Keep `libmpv` windows visible from creation so `d3d11-flip` never stalls on an initially
+    // hidden HWND (#91).
     let mut host = DesktopHost::new(DesktopHostConfig {
         composition_hint,
         pause_policy,
         enable_raw_mouse_input: false,
         synthetic_host: synthetic,
         target_monitor,
-        start_hidden: ready_event.is_some(),
+        start_hidden: cfg!(target_os = "linux") && ready_event.is_some(),
         span_all_monitors: span_all,
     })
     .map_err(|e| e.to_string())?;
@@ -231,6 +233,8 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         saturation: ((display_ov.saturation - 1.0) * 100.0) as f64,
         hue: (display_ov.hue / 1.8) as f64,
         gamma: ((display_ov.gamma - 1.0) * 100.0) as f64,
+        flip_x: display_ov.flip_x,
+        flip_y: display_ov.flip_y,
         loop_file: !resolved.is_live,
         d3d11_adapter,
         stream_mode: true,
@@ -398,7 +402,9 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                         }
                         if !revealed {
                             revealed = true;
-                            host.reveal_windows();
+                            if cfg!(target_os = "linux") {
+                                host.reveal_windows();
+                            }
                             if let Some(ref ev_name) = ready_event {
                                 frame_desktop_host::signal_named_event(ev_name);
                             }

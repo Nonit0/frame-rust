@@ -56,6 +56,12 @@ pub const ZH_CN_JSON: &str = include_str!("../assets/i18n/zh-CN.json");
 /// Embedded Turkish translation catalog (served only when `tr` is selected).
 pub const TR_JSON: &str = include_str!("../assets/i18n/tr.json");
 
+/// Embedded Spanish translation catalog (served only when `es` is selected).
+pub const ES_JSON: &str = include_str!("../assets/i18n/es.json");
+
+/// Embedded Arabic translation catalog (served only when `ar` is selected).
+pub const AR_JSON: &str = include_str!("../assets/i18n/ar.json");
+
 /// Embedded `frame-rust` application logo PNG (used in the UI header and taskbar).
 pub const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 
@@ -120,6 +126,12 @@ pub fn serve_ui_request(
         ),
         "i18n/tr.json" if language == "tr" => {
             text_response(StatusCode::OK, "application/json; charset=utf-8", TR_JSON)
+        }
+        "i18n/es.json" if language == "es" => {
+            text_response(StatusCode::OK, "application/json; charset=utf-8", ES_JSON)
+        }
+        "i18n/ar.json" if language == "ar" => {
+            text_response(StatusCode::OK, "application/json; charset=utf-8", AR_JSON)
         }
         "logo.png" => Response::builder()
             .status(StatusCode::OK)
@@ -546,6 +558,30 @@ mod tests {
                 .get("tray.exit")
                 .and_then(serde_json::Value::as_str),
             Some("Çıkış")
+        );
+
+        let es_req = Request::builder()
+            .uri("https://frameui.localhost/i18n/es.json")
+            .body(Vec::new())
+            .unwrap();
+        for language in ["en", "tr", "zh-CN"] {
+            assert_eq!(
+                serve_ui_request(&registry, language, &es_req).status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let es_resp = serve_ui_request(&registry, "es", &es_req);
+        assert_eq!(es_resp.status(), StatusCode::OK);
+        assert_eq!(
+            es_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+        let es_value: serde_json::Value = serde_json::from_slice(es_resp.body()).unwrap();
+        assert_eq!(
+            es_value
+                .get("tray.exit")
+                .and_then(serde_json::Value::as_str),
+            Some("Salir")
         );
 
         let prev_req = Request::builder()

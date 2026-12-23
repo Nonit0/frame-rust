@@ -123,8 +123,8 @@
           ? "SPOTIFY"
           : c.sourceFilter === "apple_music"
             ? "APPLE MUSIC"
-            : "ANY APP";
-      badge.textContent = `NOW PLAYING · ${srcLabel}`;
+            : t("music.previewAnyApp", "ANY APP");
+      badge.textContent = t("music.previewNowPlaying", "NOW PLAYING · {source}").replace("{source}", srcLabel);
     }
 
     const pill = el("music-active-pill");
@@ -219,6 +219,8 @@
 
     renderMusicUi();
   }
+
+  window.__frameMusicLanguageChanged = renderMusicUi;
 
   window.__frameMusicReceiveState = function (snapshot) {
     // Avoid overwriting pending unsaved local toggles during the debounce window.

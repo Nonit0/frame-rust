@@ -132,6 +132,10 @@ pub struct VideoPlayerConfig {
     pub hue: f64,
     /// GPU color gamma adjustment in mpv scale (`-100.0..=100.0`, default `0.0`).
     pub gamma: f64,
+    /// Mirror video horizontally via `vf=hflip` (#93).
+    pub flip_x: bool,
+    /// Mirror video vertically via `vf=vflip` (#93).
+    pub flip_y: bool,
     /// Loop file seamlessly forever (`true` by default for wallpapers).
     pub loop_file: bool,
     /// Optional explicit D3D11 adapter name (e.g. `"AMD Radeon 780M Graphics"`) to keep
@@ -142,6 +146,17 @@ pub struct VideoPlayerConfig {
     pub stream_mode: bool,
     /// When `stream_mode` is true and this is `false`, disables audio track decoding (`aid=no`).
     pub stream_include_audio: bool,
+}
+
+/// Returns the `libmpv` video filter (`vf`) string for requested horizontal/vertical flip (#93).
+#[must_use]
+pub const fn mpv_flip_vf(flip_x: bool, flip_y: bool) -> Option<&'static str> {
+    match (flip_x, flip_y) {
+        (true, true) => Some("hflip,vflip"),
+        (true, false) => Some("hflip"),
+        (false, true) => Some("vflip"),
+        (false, false) => None,
+    }
 }
 
 /// Options applied when loading a remote HTTPS stream URL into [`VideoPlayer`].
@@ -186,6 +201,8 @@ impl Default for VideoPlayerConfig {
             saturation: 0.0,
             hue: 0.0,
             gamma: 0.0,
+            flip_x: false,
+            flip_y: false,
             loop_file: true,
             d3d11_adapter: None,
             stream_mode: false,
@@ -399,6 +416,13 @@ impl VideoPlayer {
             handle.set_option_string(opt, val)?;
         }
 
+        if let Some(vf) = mpv_flip_vf(config.flip_x, config.flip_y) {
+            // `d3d11va` zero-copy cannot run lavfi flip filters directly; switch to `d3d11va-copy`
+            // only when the user explicitly requests horizontal/vertical flip (#93).
+            let _ = handle.set_option_string("hwdec", "d3d11va-copy");
+            let _ = handle.set_option_string("vf", vf);
+        }
+
         if let Some(ref adapter) = config.d3d11_adapter
             && let Err(err) = handle.set_option_string("d3d11-adapter", adapter)
         {
@@ -600,6 +624,17 @@ impl VideoPlayer {
         self.handle.drain_events()
     }
 
+    /// Returns `true` once mpv's video output (`vo-configured`) and decoded video dimensions are
+    /// ready, meaning frame 1 is available for display (#91).
+    #[must_use]
+    pub fn is_video_ready(&self) -> bool {
+        self.handle.get_property_flag("vo-configured") == Some(true)
+            && self
+                .handle
+                .get_property_i64("video-params/w")
+                .is_some_and(|w| w > 0)
+    }
+
     /// Queries live hardware decoding, frame-rate, and network cache telemetry from `libmpv`.
     #[must_use]
     pub fn query_stats(&self) -> VideoPlaybackStats {
@@ -688,5 +723,13 @@ mod tests {
         assert!(high.contains(&("cscale", "spline36")));
         assert!(high.contains(&("dscale", "mitchell")));
         assert!(high.contains(&("dither-depth", "auto")));
+    }
+
+    #[test]
+    fn mpv_flip_vf_maps_flip_flags_accurately() {
+        assert_eq!(mpv_flip_vf(false, false), None);
+        assert_eq!(mpv_flip_vf(true, false), Some("hflip"));
+        assert_eq!(mpv_flip_vf(false, true), Some("vflip"));
+        assert_eq!(mpv_flip_vf(true, true), Some("hflip,vflip"));
     }
 }

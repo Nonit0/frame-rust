@@ -79,6 +79,11 @@ pub fn extract_wallpaper_archive_into(
         return Err(err);
     }
 
+    if let Err(e) = hoist_project_folder(&dest_dir) {
+        let _ = fs::remove_dir_all(&dest_dir);
+        return Err(format!("Failed to unpack the wallpaper folder: {e}"));
+    }
+
     // Locate the primary wallpaper entry inside the extracted tree.
     let found = detect_extracted_entry(&dest_dir).ok_or_else(|| {
         let _ = fs::remove_dir_all(&dest_dir);
@@ -88,10 +93,9 @@ pub fn extract_wallpaper_archive_into(
         )
     })?;
 
-    // If the archive already contains a `project.json` at `found.project_dir`, use that directory
-    // directly when it is at `dest_dir`; if nested, hoist or write a root `project.json` so
-    // `scan_wallpaper_library` discovers it cleanly under `downloads/`.
-    let title = derive_title(stem, &found.rel_entry);
+    // Keep the archive's own `project.json`; otherwise write one so `scan_wallpaper_library`
+    // discovers the folder under `downloads/`.
+    let title = project_title(&dest_dir).unwrap_or_else(|| derive_title(stem, &found.rel_entry));
     if !dest_dir.join("project.json").is_file() {
         let mut preview_rel = find_preview_image(&dest_dir);
         if preview_rel.is_none()
@@ -239,6 +243,50 @@ fn extract_7z(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
         Ok(true)
     })
     .map_err(|e| format!("Failed to extract 7z `{}`: {e}", archive_path.display()))
+}
+
+/// Archiving a wallpaper folder nests it one or more levels deep, while the library only reads
+/// `project.json` directly inside an import directory. When nothing but folders (and desktop
+/// litter) sit above a `project.json`, its folder becomes `dest_dir`.
+fn hoist_project_folder(dest_dir: &Path) -> io::Result<()> {
+    let mut dir = dest_dir.to_path_buf();
+    while !dir.join("project.json").is_file() {
+        let mut only = None;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || name == "Thumbs.db" || name == "desktop.ini" {
+                continue;
+            }
+            if only.is_some() || !entry.file_type()?.is_dir() {
+                return Ok(());
+            }
+            only = Some(entry.path());
+        }
+        let Some(next) = only else {
+            return Ok(());
+        };
+        dir = next;
+    }
+    if dir == dest_dir {
+        return Ok(());
+    }
+    let mut staging = dest_dir.as_os_str().to_owned();
+    staging.push(".hoist");
+    let staging = PathBuf::from(staging);
+    let _ = fs::remove_dir_all(&staging);
+    fs::rename(&dir, &staging)?;
+    fs::remove_dir_all(dest_dir)?;
+    fs::rename(&staging, dest_dir)
+}
+
+/// The non-empty `title` of `dir/project.json`, if there is one.
+fn project_title(dir: &Path) -> Option<String> {
+    let bytes = fs::read(dir.join("project.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let title = value.get("title")?.as_str()?.trim();
+    (!title.is_empty()).then(|| title.to_string())
 }
 
 struct DetectedEntry {
@@ -545,6 +593,64 @@ mod tests {
         let proj = frame_scene::WallpaperProject::load_from_dir(&extracted.wallpaper_dir).unwrap();
         assert_eq!(proj.wallpaper_type(), frame_scene::WallpaperType::Live2D);
         assert_eq!(proj.file, "Hiyori/runtime/Hiyori.model3.json");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zipped_and_7zipped_wallpaper_folders_keep_their_project_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "frame-rust-archive-hoist-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let folder = tmp.join("src").join("My Wallpaper");
+        fs::create_dir_all(folder.join("media")).unwrap();
+        let manifest =
+            br#"{"title":"Zipped Good","type":"web","file":"index.html","tags":["Abstract"]}"#;
+        fs::write(folder.join("project.json"), manifest).unwrap();
+        fs::write(folder.join("index.html"), "<html></html>").unwrap();
+        fs::write(folder.join("media").join("a.js"), "//").unwrap();
+
+        let zip_path = tmp.join("folder.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        for name in ["project.json", "index.html", "media/a.js"] {
+            zw.start_file(format!("My Wallpaper/{name}"), opts).unwrap();
+            zw.write_all(&fs::read(folder.join(name)).unwrap()).unwrap();
+        }
+        zw.finish().unwrap();
+        let seven_path = tmp.join("folder-7z.7z");
+        let mut sw = sevenz_rust2::ArchiveWriter::create(&seven_path).unwrap();
+        for name in ["project.json", "index.html", "media/a.js"] {
+            sw.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file(&format!("My Wallpaper/{name}")),
+                Some(File::open(folder.join(name)).unwrap()),
+            )
+            .unwrap();
+        }
+        sw.finish().unwrap();
+
+        for archive in [zip_path, seven_path] {
+            let downloads = tmp.join("downloads");
+            let got = extract_wallpaper_archive_into(&archive, &downloads).unwrap();
+            assert_eq!(got.title, "Zipped Good");
+            assert_eq!(
+                fs::read(got.wallpaper_dir.join("project.json")).unwrap(),
+                manifest
+            );
+            assert!(got.wallpaper_dir.join("media").join("a.js").is_file());
+            assert!(!got.wallpaper_dir.join("My Wallpaper").exists());
+        }
+
+        // A folder next to other content is left where it is.
+        let mixed = tmp.join("mixed");
+        fs::create_dir_all(mixed.join("inner")).unwrap();
+        fs::write(mixed.join("inner").join("project.json"), manifest).unwrap();
+        fs::write(mixed.join("clip.mp4"), "x").unwrap();
+        hoist_project_folder(&mixed).unwrap();
+        assert!(mixed.join("clip.mp4").is_file());
+        assert!(mixed.join("inner").join("project.json").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
     }
