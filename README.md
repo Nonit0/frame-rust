@@ -8,6 +8,10 @@
   Live wallpapers for Linux on X11 and Wayland: Wallpaper Engine scenes, Live2D, video and web pages, with a library window and a tray icon.
 </p>
 
+<p align="center">
+  <img src="docs/assets/linux/demo.webp" alt="Changing the hue of a video wallpaper of the Sun, then switching to a synthwave wallpaper by double-clicking it in the library" width="900" />
+</p>
+
 > [!IMPORTANT]
 > This is a modified version of **[frame-rust](https://github.com/aliumutidiz/frame-rust)** by
 > **[Ali Umut İdiz](https://github.com/aliumutidiz)** and its contributors, who wrote the engine, the
@@ -38,6 +42,14 @@ Then open **frame-rust** from the application menu.
   detected automatically.
 
 Building from source, dependencies and command line use: [docs/linux.md](docs/linux.md).
+
+## Screenshots
+
+| Library and properties | On the desktop, behind the icons |
+| --- | --- |
+| <img src="docs/assets/linux/library.jpg" alt="Library window with seven wallpapers and the properties of the selected one, over a video of the Sun" /> | <img src="docs/assets/linux/desktop.jpg" alt="Cinnamon desktop with folders and panel over an animated synthwave sunset" /> |
+
+Taken on Cinnamon with wallpapers from the free catalog in Discover. Sun footage: NASA/SDO, also from Discover.
 
 ## Desktops
 
