@@ -8,6 +8,7 @@ New in this version:
 - The cover and title of the current song in scenes that show them.
 - Scripts in scenes can start and stop animations and sounds, and change the volume.
 - Web wallpapers can play local videos.
+- The color settings (saturation, hue, brightness, contrast, gamma) now work on video wallpapers.
 - Properties appear only when they apply, with their names in your language.
 - A wallpaper that crashes starts again by itself, up to three times.
 - A notice when there is a new version.

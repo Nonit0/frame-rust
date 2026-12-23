@@ -148,6 +148,29 @@ pub struct VideoPlayerConfig {
     pub stream_include_audio: bool,
 }
 
+/// Color settings as mpv properties, without the ones left at their default.
+fn color_properties(config: &VideoPlayerConfig) -> impl Iterator<Item = (&'static str, f64)> {
+    [
+        ("brightness", config.brightness),
+        ("contrast", config.contrast),
+        ("saturation", config.saturation),
+        ("hue", config.hue),
+        ("gamma", config.gamma),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name, value.clamp(-100.0, 100.0)))
+    .filter(|(_, value)| value.abs() > 0.01)
+}
+
+/// Sets the color settings of `config` on an initialized player.
+pub(crate) fn apply_color_properties(handle: &MpvHandle, config: &VideoPlayerConfig) {
+    for (name, value) in color_properties(config) {
+        if let Err(err) = handle.set_property_f64(name, value) {
+            tracing::warn!(property = name, error = %err, "mpv color setting skipped");
+        }
+    }
+}
+
 /// Returns the `libmpv` video filter (`vf`) string for requested horizontal/vertical flip (#93).
 #[must_use]
 pub const fn mpv_flip_vf(flip_x: bool, flip_y: bool) -> Option<&'static str> {
@@ -455,18 +478,7 @@ impl VideoPlayer {
         if (clamped_speed - 1.0).abs() > f64::EPSILON {
             let _ = handle.set_property_f64("speed", clamped_speed);
         }
-        for (prop, val) in [
-            ("brightness", config.brightness),
-            ("contrast", config.contrast),
-            ("saturation", config.saturation),
-            ("hue", config.hue),
-            ("gamma", config.gamma),
-        ] {
-            let clamped = val.clamp(-100.0, 100.0);
-            if clamped.abs() > 0.01 {
-                let _ = handle.set_property_f64(prop, clamped);
-            }
-        }
+        apply_color_properties(&handle, &config);
 
         Ok(Self {
             handle,
@@ -723,6 +735,18 @@ mod tests {
         assert!(high.contains(&("cscale", "spline36")));
         assert!(high.contains(&("dscale", "mitchell")));
         assert!(high.contains(&("dither-depth", "auto")));
+    }
+
+    #[test]
+    fn color_properties_skip_defaults_and_stay_in_the_mpv_range() {
+        let config = VideoPlayerConfig {
+            hue: -86.0,
+            saturation: 250.0,
+            ..VideoPlayerConfig::default()
+        };
+        let set: Vec<_> = color_properties(&config).collect();
+        assert_eq!(set, [("saturation", 100.0), ("hue", -86.0)]);
+        assert_eq!(color_properties(&VideoPlayerConfig::default()).count(), 0);
     }
 
     #[test]

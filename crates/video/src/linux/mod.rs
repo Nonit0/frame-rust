@@ -173,6 +173,7 @@ where
     if (speed - 1.0).abs() > f64::EPSILON {
         let _ = handle.set_property_f64("speed", speed);
     }
+    crate::player::apply_color_properties(&handle, config);
 
     // SAFETY: `handle` is initialized. The render thread is joined when the `RenderThread` value
     // is dropped, including on `start`'s error paths (`Drop`), and `handle` is dropped after it:
