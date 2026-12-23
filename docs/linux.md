@@ -239,4 +239,4 @@ and live scale changes have not been verified on Hyprland.
 `scripts/package-linux.sh` builds `dist/` from a release build: a `tar.gz` and, with
 [nfpm](https://nfpm.goreleaser.com) installed, `.deb`, `.rpm` and Arch packages. The
 `Linux packages` workflow does it on Ubuntu 22.04, so that the result runs with
-glibc 2.35 or newer, and publishes a release for tags like `linux-v2.5.3-1`.
+glibc 2.35 or newer, and publishes a release for tags like `linux-v2.5.3-2`.

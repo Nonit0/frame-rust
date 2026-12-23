@@ -537,7 +537,6 @@
   "type.web": "Web",
   "update.close": "Kapat",
   "update.connecting": "Bağlanıyor…",
-  "update.defaultNotes": "Performans iyileştirmeleri, uyumluluk düzeltmeleri ve görsel tutarlılık güncellemeleri.",
   "update.downloadFailed": "Güncelleme yükleyicisi indirilemedi.",
   "update.downloadInstall": "İndir ve Yükle",
   "update.downloaded": "{size} indirildi",

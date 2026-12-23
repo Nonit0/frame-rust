@@ -537,7 +537,6 @@
   "type.web": "网页",
   "update.close": "关闭",
   "update.connecting": "正在连接…",
-  "update.defaultNotes": "性能改进、兼容性修复和视觉一致性更新。",
   "update.downloadFailed": "下载更新安装程序失败。",
   "update.downloadInstall": "下载并安装",
   "update.downloaded": "已下载 {size}",

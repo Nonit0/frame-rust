@@ -2355,6 +2355,17 @@ html, body {
   .header-right-bar .live-meta { display: none; }
 }
 
+/* Longer words than in English: the bar tightens earlier. */
+@media (max-width: 1440px) {
+  .header-update-pill #header-update-label { display: none; }
+  :root:not(:lang(en), :lang(zh)) .folder-tab { padding: 0 11px; font-size: 13px; gap: 6px; }
+  :root:not(:lang(en), :lang(zh)) .util-tab { padding: 0 8px; font-size: 13px; gap: 5px; }
+}
+
+@media (max-width: 1140px) {
+  :root:not(:lang(en), :lang(zh)) .util-tab span { display: none; }
+}
+
 @media (max-width: 1280px) {
   .folder-tab { padding: 0 13px; font-size: 13.5px; gap: 6px; }
   .util-tab { padding: 0 9px; font-size: 13.5px; gap: 5px; }

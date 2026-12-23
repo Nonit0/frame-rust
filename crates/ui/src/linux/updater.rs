@@ -25,6 +25,18 @@ struct Release {
     tag_name: String,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+/// The list of changes: the items of the release text, without the installation table.
+fn changes(body: &str) -> String {
+    body.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("- "))
+        .take(10)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Version and package number of a tag such as `linux-v2.5.3-1`.
@@ -88,6 +100,7 @@ fn compare(release: Result<Release, String>, version: &str, package: u32) -> Upd
         .zip(current)
         .is_some_and(|(latest, current)| latest > current);
     result.latest_version = Some(release.tag_name.trim_start_matches("linux-").to_owned());
+    result.release_notes = changes(release.body.as_deref().unwrap_or_default());
     let page = format!("https://github.com/{REPOSITORY}/");
     if release.html_url.starts_with(&page) {
         result.release_url = Some(release.html_url);
@@ -129,10 +142,18 @@ pub fn launch_detached_msi_upgrade(
 mod tests {
     use super::*;
 
+    #[test]
+    fn notes_are_only_the_listed_changes() {
+        let body = "Packages of…\r\n\r\n- One.\r\n- Two.\r\n\r\n| Arch | `pacman` |\r\n";
+        assert_eq!(changes(body), "- One.\n- Two.");
+        assert_eq!(changes("| Arch | `pacman` |"), "");
+    }
+
     fn is_newer(tag: &str, version: &str, package: u32) -> bool {
         let release = Release {
             tag_name: tag.to_owned(),
             html_url: String::new(),
+            body: None,
         };
         compare(Ok(release), version, package).update_available
     }
@@ -153,9 +174,11 @@ mod tests {
         let release = Release {
             tag_name: "linux-v2.5.3-2".to_owned(),
             html_url: "https://example.com/".to_owned(),
+            body: Some("- One.".to_owned()),
         };
         let result = compare(Ok(release), "2.5.3", 1);
         assert_eq!(result.latest_version.as_deref(), Some("v2.5.3-2"));
+        assert_eq!(result.release_notes, "- One.");
         assert_eq!(
             result.release_url.as_deref(),
             Some("https://github.com/Nonit0/frame-rust/releases/latest")

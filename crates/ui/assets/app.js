@@ -999,14 +999,12 @@
     updateFilterBadges();
   }
 
-  function renderUpdateNotesHtml(rawNotes) {
+  function renderUpdateNotes(rawNotes) {
     const lines = String(rawNotes || "")
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => l.length > 0 && !l.startsWith("**Full Changelog**"));
-    if (lines.length === 0) {
-      return `<ul><li>${t("update.defaultNotes", "Performance improvements, compatibility fixes, and visual parity updates.")}</li></ul>`;
-    }
+    if (lines.length === 0) return null;
     const items = [];
     for (const raw of lines) {
       const cleaned = raw
@@ -1089,12 +1087,10 @@
 
     const notesBox = document.getElementById("upd-notes-box");
     notesBox.innerHTML = "";
-    const rendered = renderUpdateNotesHtml(upd.releaseNotes);
-    if (typeof rendered === "string") {
-      notesBox.innerHTML = rendered;
-    } else {
-      notesBox.appendChild(rendered);
-    }
+    const notes = renderUpdateNotes(upd.releaseNotes);
+    if (notes) notesBox.appendChild(notes);
+    notesBox.hidden = !notes;
+    document.getElementById("upd-notes-label").hidden = !notes;
 
     const progCard = document.getElementById("upd-progress-card");
     const errBox = document.getElementById("upd-error-box");

@@ -536,7 +536,6 @@
   "type.web": "ويب",
   "update.close": "إغلاق",
   "update.connecting": "جارٍ الاتصال…",
-  "update.defaultNotes": "تحسينات في الأداء والتوافق والمظهر.",
   "update.downloadFailed": "فشل تنزيل مثبّت التحديث.",
   "update.downloadInstall": "تنزيل وتثبيت",
   "update.downloaded": "تم تنزيل {size}",

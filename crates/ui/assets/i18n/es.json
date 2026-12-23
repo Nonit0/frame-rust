@@ -608,7 +608,6 @@
   "type.web": "Web",
   "update.close": "Cerrar",
   "update.connecting": "Conectando…",
-  "update.defaultNotes": "Mejoras de rendimiento, correcciones de compatibilidad y mejoras visuales.",
   "update.downloadFailed": "No se pudo descargar el instalador de actualización.",
   "update.downloadInstall": "Descargar e instalar",
   "update.downloaded": "{size} descargados",
