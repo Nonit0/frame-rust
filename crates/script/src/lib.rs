@@ -138,6 +138,30 @@ pub struct SceneScriptOps {
     pub layer_ops: Vec<ScriptLayerOp>,
     /// Sound layer names triggered via `layer.play()`.
     pub sound_triggers: Vec<String>,
+    /// Keys of the user shortcuts scripts asked to open (`engine.openUserShortcut`).
+    pub shortcuts: Vec<String>,
+}
+
+/// Which layers are under the cursor when an event is dispatched.
+#[derive(Debug, Clone, Default)]
+pub enum CursorHits {
+    /// Not measured: every script gets the event.
+    #[default]
+    Unknown,
+    /// The cursor is not over the wallpaper.
+    Outside,
+    /// Whether each named layer is under the cursor. Missing layers count as hit.
+    Layers(HashMap<String, bool>),
+}
+
+impl CursorHits {
+    fn to_js(&self) -> String {
+        match self {
+            Self::Unknown => "null".into(),
+            Self::Outside => "false".into(),
+            Self::Layers(hits) => serde_json::to_string(hits).unwrap_or_else(|_| "null".into()),
+        }
+    }
 }
 
 /// Opaque handle to a compiled SceneScript property instance inside [`SceneScriptEngine`].
@@ -267,58 +291,40 @@ impl SceneScriptEngine {
         });
     }
 
-    /// Dispatches a desktop left-click event (`cursorDown` / `cursorClick`) to all scripts
-    /// exporting cursor interaction callbacks (e.g. interactive jump / button scenes).
-    pub fn dispatch_cursor_down(&mut self, world_pos: [f32; 3]) {
-        let _ = self.with_timeout(|ctx| {
-            let dispatch: Function = ctx
-                .globals()
-                .get("__weDispatchCursorDown")
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            dispatch
-                .call::<_, ()>((
-                    f64::from(world_pos[0]),
-                    f64::from(world_pos[1]),
-                    f64::from(world_pos[2]),
-                ))
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            Ok(())
-        });
+    /// Dispatches a primary mouse-button press (`cursorDown`) to the scripts of the layers under
+    /// the cursor.
+    pub fn dispatch_cursor_down(&mut self, world_pos: [f32; 3], hits: &CursorHits) {
+        self.dispatch_cursor("__weDispatchCursorDown", world_pos, hits);
     }
 
-    /// Dispatches a primary mouse-button release (`cursorUp`) in scene world coordinates.
-    pub fn dispatch_cursor_up(&mut self, world_pos: [f32; 3]) {
-        let _ = self.with_timeout(|ctx| {
-            let dispatch: Function = ctx
-                .globals()
-                .get("__weDispatchCursorUp")
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            dispatch
-                .call::<_, ()>((
-                    f64::from(world_pos[0]),
-                    f64::from(world_pos[1]),
-                    f64::from(world_pos[2]),
-                ))
-                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
-            Ok(())
-        });
+    /// Dispatches a primary mouse-button release: `cursorUp`, and `cursorClick` for the layers
+    /// where the press started too.
+    pub fn dispatch_cursor_up(&mut self, world_pos: [f32; 3], hits: &CursorHits) {
+        self.dispatch_cursor("__weDispatchCursorUp", world_pos, hits);
     }
 
-    /// Dispatches a desktop cursor movement event (`cursorMove`) in scene world coordinates.
-    pub fn dispatch_cursor_move(&mut self, world_pos: [f32; 3]) {
-        if !self.has_cursor_handlers {
-            return;
+    /// Dispatches a cursor movement (`cursorMove`, `cursorEnter`, `cursorLeave`).
+    pub fn dispatch_cursor_move(&mut self, world_pos: [f32; 3], hits: &CursorHits) {
+        if self.has_cursor_handlers {
+            self.dispatch_cursor("__weDispatchCursorMove", world_pos, hits);
         }
+    }
+
+    fn dispatch_cursor(&mut self, function: &str, world_pos: [f32; 3], hits: &CursorHits) {
         let _ = self.with_timeout(|ctx| {
             let dispatch: Function = ctx
                 .globals()
-                .get("__weDispatchCursorMove")
+                .get(function)
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            let hits: JsValue = ctx
+                .eval(format!("({})", hits.to_js()))
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
             dispatch
                 .call::<_, ()>((
                     f64::from(world_pos[0]),
                     f64::from(world_pos[1]),
                     f64::from(world_pos[2]),
+                    hits,
                 ))
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
             Ok(())
@@ -456,6 +462,10 @@ impl SceneScriptEngine {
                     ops.sound_triggers.push(name.to_string());
                 }
             }
+        }
+        if let Some(arr) = val.get("shortcuts").and_then(JsonValue::as_array) {
+            ops.shortcuts
+                .extend(arr.iter().filter_map(|s| s.as_str().map(str::to_string)));
         }
         ops
     }
@@ -1399,7 +1409,7 @@ export function update() {
             .expect("compile controller");
 
         // Trigger jump via desktop click.
-        engine.dispatch_cursor_down([150.0, 100.0, 0.0]);
+        engine.dispatch_cursor_down([150.0, 100.0, 0.0], &CursorHits::Unknown);
         let after_click = engine.take_layer_mutations();
         assert!(!after_click["mario_walk_1"].visible);
         assert!(after_click["vita_jump"].visible);
@@ -1419,6 +1429,115 @@ export function update() {
             after_tick["vita_jump"].origin
         );
         assert!(engine.has_cursor_handlers());
+    }
+
+    /// Two buttons that open a shortcut on click, and `log` with every event of the first.
+    fn shortcut_engine() -> SceneScriptEngine {
+        let props = BTreeMap::from([
+            ("one".to_string(), serde_json::json!({ "isbound": true })),
+            ("two".to_string(), serde_json::json!({ "isbound": true })),
+            ("free".to_string(), serde_json::json!({ "isbound": false })),
+        ]);
+        let mut engine = SceneScriptEngine::new((100, 100), &props).expect("engine init");
+        for name in ["one", "two"] {
+            let info = ScriptLayerInfo {
+                name: name.into(),
+                ..Default::default()
+            };
+            let script = format!(
+                "export function cursorClick() {{
+                    if (engine.openUserShortcut('free')) thisLayer.alpha = 0;
+                    engine.openUserShortcut('{name}');
+                    engine.openUserShortcut('{name}');
+                }}
+                export function cursorEnter() {{ thisLayer.text = 'enter'; }}
+                export function cursorLeave() {{ thisLayer.text = 'leave'; }}
+                export function cursorUp() {{ thisLayer.scale = new Vec3(2, 2, 2); }}
+                export function update(v) {{ engine.openUserShortcut('{name}'); return v; }}"
+            );
+            engine
+                .compile_property(name, &script, None, &props, &ScriptValue::Bool(true), &info)
+                .expect("compile");
+        }
+        engine
+    }
+
+    fn over(name: &str) -> CursorHits {
+        CursorHits::Layers(
+            ["one", "two"]
+                .into_iter()
+                .map(|layer| (layer.to_string(), layer == name))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_click_opens_only_the_shortcut_of_the_clicked_layer_once() {
+        let mut engine = shortcut_engine();
+        engine.dispatch_cursor_down([0.0; 3], &over("two"));
+        assert!(engine.take_scene_ops().shortcuts.is_empty());
+        engine.dispatch_cursor_up([0.0; 3], &over("two"));
+        assert_eq!(engine.take_scene_ops().shortcuts, ["two"]);
+        let changed = engine.take_layer_mutations();
+        assert!(!changed.contains_key("one"));
+        assert!((changed["two"].alpha - 1.0).abs() < 1e-6, "unset shortcut");
+    }
+
+    #[test]
+    fn a_press_released_elsewhere_is_not_a_click() {
+        let mut engine = shortcut_engine();
+        for released in [over("two"), CursorHits::Outside] {
+            engine.dispatch_cursor_down([0.0; 3], &over("one"));
+            engine.dispatch_cursor_up([0.0; 3], &released);
+            assert!(engine.take_scene_ops().shortcuts.is_empty());
+            // The layer where the press started still hears about the release.
+            assert!(engine.take_layer_mutations().contains_key("one"));
+        }
+        engine.dispatch_cursor_up([0.0; 3], &over("one"));
+        assert!(engine.take_scene_ops().shortcuts.is_empty());
+    }
+
+    #[test]
+    fn a_single_control_is_pressed_from_anywhere_but_opens_no_shortcut() {
+        let props = BTreeMap::from([("one".to_string(), serde_json::json!({ "isbound": true }))]);
+        let mut engine = SceneScriptEngine::new((100, 100), &props).expect("engine init");
+        let info = ScriptLayerInfo {
+            name: "one".into(),
+            ..Default::default()
+        };
+        let script = "export function cursorDown() {
+                thisLayer.text = 'jump';
+                engine.openUserShortcut('one');
+            }
+            export function cursorClick() { engine.openUserShortcut('one'); }";
+        engine
+            .compile_property("one", script, None, &props, &ScriptValue::Bool(true), &info)
+            .expect("compile");
+        engine.dispatch_cursor_down([0.0; 3], &over("two"));
+        engine.dispatch_cursor_up([0.0; 3], &over("one"));
+        assert_eq!(engine.take_layer_mutations()["one"].text, "jump");
+        assert!(engine.take_scene_ops().shortcuts.is_empty());
+
+        engine.dispatch_cursor_down([0.0; 3], &over("one"));
+        assert_eq!(engine.take_scene_ops().shortcuts, ["one"]);
+    }
+
+    #[test]
+    fn shortcuts_cannot_be_opened_without_a_click() {
+        let mut engine = shortcut_engine();
+        let _ = engine.update_bool(ScriptHandle(0), true);
+        assert!(engine.take_scene_ops().shortcuts.is_empty());
+    }
+
+    #[test]
+    fn hover_follows_the_measured_layers() {
+        let mut engine = shortcut_engine();
+        engine.dispatch_cursor_move([0.0; 3], &over("one"));
+        let entered = engine.take_layer_mutations();
+        assert_eq!(entered["one"].text, "enter");
+        assert!(!entered.contains_key("two"));
+        engine.dispatch_cursor_move([0.0; 3], &CursorHits::Outside);
+        assert_eq!(engine.take_layer_mutations()["one"].text, "leave");
     }
 
     #[test]

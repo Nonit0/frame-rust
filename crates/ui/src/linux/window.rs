@@ -4,7 +4,7 @@
 //! Until then the main loop sleeps on a condition variable; afterwards it sleeps in GLib.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -264,11 +264,15 @@ fn run_dialog(
     title: &str,
     action: gtk::FileChooserAction,
     filters: Vec<gtk::FileFilter>,
+    folder: Option<&Path>,
 ) -> Option<PathBuf> {
     init_gtk().ok()?;
     let dialog = gtk::FileChooserNative::new(Some(title), owner.as_ref(), action, None, None);
     for filter in filters {
         dialog.add_filter(filter);
+    }
+    if let Some(folder) = folder {
+        dialog.set_current_folder(folder);
     }
     let accepted = dialog.run() == gtk::ResponseType::Accept;
     let chosen = accepted.then(|| dialog.filename()).flatten();
@@ -296,6 +300,20 @@ pub fn pick_wallpaper_file_dialog(owner: Option<gtk::Window>, language: &str) ->
         tr_or(language, "dialog.importFileTitle", "Import Wallpaper File"),
         gtk::FileChooserAction::Open,
         filters,
+        None,
+    )
+}
+
+/// Asks for any file, starting at the installed applications.
+#[must_use]
+pub fn pick_file_dialog(owner: Option<gtk::Window>, title: &str) -> Option<PathBuf> {
+    let applications = Path::new("/usr/share/applications");
+    run_dialog(
+        owner,
+        title,
+        gtk::FileChooserAction::Open,
+        Vec::new(),
+        applications.is_dir().then_some(applications),
     )
 }
 
@@ -307,6 +325,7 @@ pub fn pick_folder_dialog(owner: Option<gtk::Window>, title: &str) -> Option<Pat
         title,
         gtk::FileChooserAction::SelectFolder,
         Vec::new(),
+        None,
     )
 }
 

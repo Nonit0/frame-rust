@@ -329,6 +329,11 @@ pub enum UiRequest {
         /// `"weAssets"` or `"extraDir"`.
         target: String,
     },
+    /// Ask for the file or folder of a wallpaper shortcut; the answer goes to `__framePickedPath`.
+    PickShortcutPath {
+        /// Ask for a folder instead of a file.
+        folder: bool,
+    },
     /// Open native Windows File Picker to import an external video, image, web, app, or scene file.
     ImportWallpaperFile,
     /// Open native Windows Folder Picker to import a local wallpaper project folder.
@@ -1322,6 +1327,8 @@ fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
                 .map_or_else(|| prop.value.clone(), Value::Number),
             other => other.clone(),
         },
+        // Only the user decides what a shortcut opens, never the wallpaper.
+        _ if frame_scene::is_user_shortcut(&raw_type) => Value::String(String::new()),
         _ => prop.value.clone(),
     };
 

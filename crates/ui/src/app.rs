@@ -3,7 +3,7 @@
 //! [`WallpaperSupervisor`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
 use std::rc::Rc;
@@ -52,7 +52,7 @@ use crate::updater::{
     download_msi_with_progress, is_portable_install, launch_detached_msi_upgrade,
 };
 use crate::window::{
-    UiWindow, WindowSyncEvent, pick_folder_dialog, pick_wallpaper_file_dialog,
+    UiWindow, WindowSyncEvent, pick_file_dialog, pick_folder_dialog, pick_wallpaper_file_dialog,
     pump_thread_messages, read_windows_accent_palette, wait_for_ui_messages_or_event,
 };
 use crate::workshop::{
@@ -343,6 +343,14 @@ impl UiSession {
             return;
         };
         let script = format!("window.__frameReceiveState && window.__frameReceiveState({json});");
+        let _ = self.webview.evaluate_script(&script);
+    }
+
+    fn push_picked_path(&self, path: &Path) {
+        let Ok(json) = serde_json::to_string(&path.to_string_lossy()) else {
+            return;
+        };
+        let script = format!("window.__framePickedPath && window.__framePickedPath({json});");
         let _ = self.webview.evaluate_script(&script);
     }
 
@@ -2826,6 +2834,22 @@ impl UiApp {
                             &[("path", selected.as_str())],
                         ),
                     }));
+                }
+            }
+            UiRequest::PickShortcutPath { folder } => {
+                let owner = self.session.as_ref().map(|s| s.window.dialog_owner());
+                let language = &self.settings.language;
+                let chosen = if folder {
+                    let title = tr_or(language, "dialog.shortcutFolder", "Choose a folder");
+                    pick_folder_dialog(owner, title)
+                } else {
+                    let title = tr_or(language, "dialog.shortcutFile", "Choose a file or program");
+                    pick_file_dialog(owner, title)
+                };
+                if let Some(path) = chosen
+                    && let Some(session) = &self.session
+                {
+                    session.push_picked_path(&path);
                 }
             }
             UiRequest::ImportWallpaperFile => {

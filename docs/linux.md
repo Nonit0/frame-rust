@@ -34,6 +34,10 @@ YouTube wallpapers also need `yt-dlp` and, to join downloaded video and audio,
   of web wallpapers use MPRIS. Only cover art stored on disk is shown, because
   frame-rust does not download the covers that some players publish as web links.
 - Web wallpapers run in WebKitGTK, not Chromium, so some may look different.
+- Some scenes have user shortcuts: parts that open something when clicked. Choose
+  what in the wallpaper's properties: a file or program, a folder, a website or a
+  command. Wallpapers cannot fill them in, and what they open keeps running when
+  frame-rust closes. `.desktop` files need `gio`; the rest opens with `xdg-open`.
 - Ctrl+Alt+P pauses, Ctrl+Alt+M mutes and Ctrl+Alt+N changes the wallpaper.
 
 ### How it works on Wayland
@@ -230,4 +234,4 @@ and live scale changes have not been verified on Hyprland.
 `scripts/package-linux.sh` builds `dist/` from a release build: a `tar.gz` and, with
 [nfpm](https://nfpm.goreleaser.com) installed, `.deb`, `.rpm` and Arch packages. The
 `Linux packages` workflow does it on Ubuntu 22.04, so that the result runs with
-glibc 2.35 or newer, and publishes a release for tags like `linux-v2.5.2-2`.
+glibc 2.35 or newer, and publishes a release for tags like `linux-v2.5.2-3`.

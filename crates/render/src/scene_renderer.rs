@@ -24,7 +24,10 @@ use frame_scene::{
     CameraPathsFile, DynamicValue, EffectDefinition, MaterialDefinition, MaterialPass,
     ModelDefinition, SceneDocument, SceneObject, SceneObjectKind, parse_vec2_str, parse_vec3_str,
 };
-use frame_script::{SceneScriptEngine, ScriptHandle, ScriptLayerInfo, ScriptLayerOp, ScriptValue};
+use frame_script::{
+    CursorHits, SceneScriptEngine, SceneScriptOps, ScriptHandle, ScriptLayerInfo, ScriptLayerOp,
+    ScriptValue,
+};
 use serde_json::Value;
 
 use crate::assets::SceneAssetSource;
@@ -1452,6 +1455,15 @@ struct PreparedTextLayer {
     scripts: LayerScripts,
 }
 
+/// What it takes to find the layers under the cursor.
+#[derive(Clone, Copy)]
+struct CursorView {
+    view_projection: Mat4,
+    parallax: [f32; 2],
+    /// Width and height of the visible part of the scene.
+    visible: [f32; 2],
+}
+
 struct PreparedPuppetChannelmap {
     submesh: PreparedModelSubmesh,
     target_rt: Arc<GpuTexture>,
@@ -1466,6 +1478,12 @@ struct PreparedLayer {
     angles: Cell<[f32; 3]>,
     parent_transform: Cell<Mat4>,
     local_ortho: Mat4,
+    /// Image rectangle `(x0, x1, y0, y1)` in the layer's own space.
+    local_bounds: (f32, f32, f32, f32),
+    /// `"solid": false` layers get no cursor events.
+    takes_cursor: bool,
+    /// `"disablepropagation": true` layers hide the ones below from the cursor.
+    blocks_cursor: bool,
     parallax_depth: [f32; 2],
     color: Cell<[f32; 3]>,
     brightness: f32,
@@ -1506,6 +1524,73 @@ struct PreparedLayer {
     timelines: LayerTimelines,
     scripts: LayerScripts,
     passes: Vec<CompiledPass>,
+}
+
+impl PreparedLayer {
+    /// Model matrix of a layer that is neither fullscreen nor a billboard.
+    fn flat_model(&self, parallax: [f32; 2]) -> Mat4 {
+        flat_layer_model(
+            self.parent_transform.get(),
+            self.origin.get(),
+            self.angles.get(),
+            self.scale.get(),
+            self.parallax_depth,
+            parallax,
+        )
+    }
+}
+
+fn flat_layer_model(
+    parent: Mat4,
+    origin: [f32; 3],
+    angles: [f32; 3],
+    scale: [f32; 3],
+    depth: [f32; 2],
+    parallax: [f32; 2],
+) -> Mat4 {
+    let local = Mat4::mul(
+        Mat4::translate(
+            origin[0] + parallax[0] * depth[0],
+            origin[1] + parallax[1] * depth[1],
+            origin[2],
+        ),
+        Mat4::mul(
+            Mat4::rotate_euler_xyz(angles[0], angles[1], angles[2]),
+            Mat4::scale(scale[0], scale[1], scale[2]),
+        ),
+    );
+    Mat4::mul(parent, local)
+}
+
+/// Whether the rectangle `bounds`, projected by `mvp`, covers `point` (clip space, Y up).
+fn projected_rect_contains(
+    mvp: &Mat4,
+    (x0, x1, y0, y1): (f32, f32, f32, f32),
+    point: [f32; 2],
+) -> bool {
+    let m = &mvp.0;
+    let mut corners = [[0.0_f32; 2]; 4];
+    for (corner, [x, y]) in corners
+        .iter_mut()
+        .zip([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+    {
+        let w = m[3] * x + m[7] * y + m[15];
+        if w <= 1e-6 {
+            return false;
+        }
+        *corner = [
+            (m[0] * x + m[4] * y + m[12]) / w,
+            (m[1] * x + m[5] * y + m[13]) / w,
+        ];
+    }
+    let mut area = 0.0_f32;
+    let mut sides = [0.0_f32; 4];
+    for (i, side) in sides.iter_mut().enumerate() {
+        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+        area += a[0] * b[1] - b[0] * a[1];
+        *side = (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0]);
+    }
+    area.abs() > 1e-9 && (sides.iter().all(|s| *s >= 0.0) || sides.iter().all(|s| *s <= 0.0))
 }
 
 struct SceneBlitPass {
@@ -1722,6 +1807,9 @@ pub struct SceneRenderer {
     dynamic_templates: HashMap<String, DynamicAssetTemplate>,
     dynamic_nodes: RefCell<Vec<DynamicSceneNode>>,
     pending_layer_ops: RefCell<Vec<ScriptLayerOp>>,
+    pending_shortcut: RefCell<Option<String>>,
+    /// View of the last frame drawn on the monitor with the cursor.
+    cursor_view: Cell<Option<CursorView>>,
     pending_sound_triggers: RefCell<Vec<String>>,
     dyn_seed_counter: Cell<u64>,
     sound_specs: Vec<SoundLayerSpec>,
@@ -3015,6 +3103,9 @@ impl SceneRenderer {
                                     angles: Cell::new(angles),
                                     parent_transform: Cell::new(parent_transform),
                                     local_ortho,
+                                    local_bounds: (x0, x1, y0, y1),
+                                    takes_cursor: obj.solid != Some(false),
+                                    blocks_cursor: obj.disablepropagation == Some(true),
                                     parallax_depth,
                                     color: Cell::new(color),
                                     brightness,
@@ -4220,6 +4311,9 @@ impl SceneRenderer {
                 angles: Cell::new(angles),
                 parent_transform: Cell::new(parent_transform),
                 local_ortho,
+                local_bounds: (x0, x1, y0, y1),
+                takes_cursor: obj.solid != Some(false),
+                blocks_cursor: obj.disablepropagation == Some(true),
                 parallax_depth,
                 color: Cell::new(color),
                 brightness,
@@ -4521,6 +4615,8 @@ impl SceneRenderer {
             dynamic_templates,
             dynamic_nodes: RefCell::new(Vec::new()),
             pending_layer_ops: RefCell::new(initial_layer_ops),
+            pending_shortcut: RefCell::new(None),
+            cursor_view: Cell::new(None),
             pending_sound_triggers: RefCell::new(initial_sound_triggers),
             dyn_seed_counter: Cell::new(1),
             sound_specs,
@@ -4695,22 +4791,37 @@ impl SceneRenderer {
             let mut se = se_cell.borrow_mut();
             se.dispatch_media(snapshot);
             let ops = se.take_scene_ops();
-            self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
-            self.pending_sound_triggers
-                .borrow_mut()
-                .extend(ops.sound_triggers);
+            self.queue_script_ops(ops);
             let muts = se.take_layer_mutations();
             apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
         }
     }
 
+    fn queue_script_ops(&self, ops: SceneScriptOps) {
+        self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
+        self.pending_sound_triggers
+            .borrow_mut()
+            .extend(ops.sound_triggers);
+    }
+
+    /// Takes the key of the user shortcut that the last click asked to open.
+    pub fn take_shortcut_request(&self) -> Option<String> {
+        self.pending_shortcut.borrow_mut().take()
+    }
+
     fn cursor_world_pos(&self, norm_x: f32, norm_y: f32) -> [f32; 3] {
         match self.camera_mode {
-            SceneCameraMode::Ortho => [
-                norm_x * self.ortho_width,
-                (1.0 - norm_y) * self.ortho_height,
-                0.0,
-            ],
+            SceneCameraMode::Ortho => {
+                let [width, height] = self
+                    .cursor_view
+                    .get()
+                    .map_or([self.ortho_width, self.ortho_height], |view| view.visible);
+                [
+                    self.ortho_width * 0.5 + (norm_x - 0.5) * width,
+                    self.ortho_height * 0.5 + (0.5 - norm_y) * height,
+                    0.0,
+                ]
+            }
             SceneCameraMode::Perspective { center, .. } => [
                 center[0] + (norm_x - 0.5) * self.ortho_width,
                 center[1] + (0.5 - norm_y) * self.ortho_height,
@@ -4719,55 +4830,124 @@ impl SceneRenderer {
         }
     }
 
-    /// Dispatches a desktop primary-button click (`cursorDown` / `cursorClick`) to interactive
-    /// SceneScript handlers and immediately synchronizes any resulting cross-layer mutations.
-    pub fn dispatch_cursor_down(&self, norm_x: f32, norm_y: f32) {
-        if let Some(se_cell) = &self.script_engine {
-            let world = self.cursor_world_pos(norm_x, norm_y);
-            let mut se = se_cell.borrow_mut();
-            se.dispatch_cursor_down(world);
-            let ops = se.take_scene_ops();
-            self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
-            self.pending_sound_triggers
-                .borrow_mut()
-                .extend(ops.sound_triggers);
-            let muts = se.take_layer_mutations();
-            apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
+    /// Finds the layers under the cursor in the last frame, from the top one down.
+    fn cursor_hits(&self, norm_x: f32, norm_y: f32) -> CursorHits {
+        let Some(view) = self.cursor_view.get() else {
+            return CursorHits::Unknown;
+        };
+        let point = [norm_x * 2.0 - 1.0, 1.0 - norm_y * 2.0];
+        let mut hits = HashMap::new();
+        let mut blocked = false;
+        for (index, node) in self.nodes.iter().enumerate().rev() {
+            let shown = !blocked && self.is_node_shown(index);
+            let (name, hit) = match node {
+                SceneNode::Image(layer) => {
+                    let hit = shown
+                        && layer.takes_cursor
+                        && (layer.fullscreen
+                            || layer.is_billboard_sprite
+                            || projected_rect_contains(
+                                &Mat4::mul(view.view_projection, layer.flat_model(view.parallax)),
+                                layer.local_bounds,
+                                point,
+                            ));
+                    blocked |= hit && layer.blocks_cursor;
+                    (&layer.name, hit)
+                }
+                SceneNode::Text(text) => {
+                    let model = flat_layer_model(
+                        text.parent_transform.get(),
+                        text.origin.get(),
+                        text.angles.get(),
+                        text.scale.get(),
+                        text.parallax_depth,
+                        view.parallax,
+                    );
+                    let hit = shown
+                        && projected_rect_contains(
+                            &Mat4::mul(view.view_projection, model),
+                            text.renderer.quad_bounds(),
+                            point,
+                        );
+                    (&text.name, hit)
+                }
+                _ => continue,
+            };
+            // Layers can share a name, and scripts only know the name.
+            *hits.entry(name.clone()).or_insert(false) |= hit;
         }
+        CursorHits::Layers(hits)
     }
 
-    /// Dispatches a desktop primary-button release (`cursorUp`) to interactive SceneScript handlers.
-    pub fn dispatch_cursor_up(&self, norm_x: f32, norm_y: f32) {
+    fn dispatch_cursor(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        hits: &CursorHits,
+        dispatch: fn(&mut SceneScriptEngine, [f32; 3], &CursorHits),
+    ) {
         if let Some(se_cell) = &self.script_engine {
             let world = self.cursor_world_pos(norm_x, norm_y);
             let mut se = se_cell.borrow_mut();
-            se.dispatch_cursor_up(world);
-            let ops = se.take_scene_ops();
-            self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
-            self.pending_sound_triggers
-                .borrow_mut()
-                .extend(ops.sound_triggers);
-            let muts = se.take_layer_mutations();
-            apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
-        }
-    }
-
-    /// Dispatches desktop cursor movement (`cursorMove`) to interactive SceneScript handlers.
-    pub fn dispatch_cursor_move(&self, norm_x: f32, norm_y: f32) {
-        if let Some(se_cell) = &self.script_engine {
-            let world = self.cursor_world_pos(norm_x, norm_y);
-            let mut se = se_cell.borrow_mut();
-            if !se.has_cursor_handlers() {
-                return;
+            dispatch(&mut se, world, hits);
+            let mut ops = se.take_scene_ops();
+            // Only real clicks open shortcuts: requests that appear anywhere else are dropped.
+            if let Some(key) = ops.shortcuts.pop() {
+                *self.pending_shortcut.borrow_mut() = Some(key);
             }
-            se.dispatch_cursor_move(world);
-            let ops = se.take_scene_ops();
-            self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
-            self.pending_sound_triggers
-                .borrow_mut()
-                .extend(ops.sound_triggers);
+            self.queue_script_ops(ops);
             let muts = se.take_layer_mutations();
             apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
+        }
+    }
+
+    /// Dispatches a desktop primary-button press (`cursorDown`) to the scripts of the layers under
+    /// the cursor and immediately synchronizes any resulting cross-layer mutations.
+    pub fn dispatch_cursor_down(&self, norm_x: f32, norm_y: f32) {
+        let hits = self.cursor_hits(norm_x, norm_y);
+        self.dispatch_cursor(
+            norm_x,
+            norm_y,
+            &hits,
+            SceneScriptEngine::dispatch_cursor_down,
+        );
+    }
+
+    /// Dispatches a desktop primary-button release (`cursorUp` / `cursorClick`).
+    pub fn dispatch_cursor_up(&self, norm_x: f32, norm_y: f32) {
+        let hits = self.cursor_hits(norm_x, norm_y);
+        self.dispatch_cursor(norm_x, norm_y, &hits, SceneScriptEngine::dispatch_cursor_up);
+    }
+
+    /// Dispatches desktop cursor movement (`cursorMove`, `cursorEnter`, `cursorLeave`).
+    pub fn dispatch_cursor_move(&self, norm_x: f32, norm_y: f32) {
+        if !self.has_cursor_scripts() {
+            return;
+        }
+        let hits = self.cursor_hits(norm_x, norm_y);
+        self.dispatch_cursor(
+            norm_x,
+            norm_y,
+            &hits,
+            SceneScriptEngine::dispatch_cursor_move,
+        );
+    }
+
+    /// Tells scripts that the cursor is no longer over the wallpaper. With `released`, a press
+    /// that started on it ends too, without counting as a click.
+    pub fn dispatch_cursor_outside(&self, norm_x: f32, norm_y: f32, released: bool) {
+        if !self.has_cursor_scripts() {
+            return;
+        }
+        let hits = CursorHits::Outside;
+        self.dispatch_cursor(
+            norm_x,
+            norm_y,
+            &hits,
+            SceneScriptEngine::dispatch_cursor_move,
+        );
+        if released {
+            self.dispatch_cursor(norm_x, norm_y, &hits, SceneScriptEngine::dispatch_cursor_up);
         }
     }
 
@@ -5473,6 +5653,14 @@ impl SceneRenderer {
                 (Mat4::mul(proj, view), act_eye)
             }
         };
+
+        if cursor_norm.is_some() || self.cursor_view.get().is_none() {
+            self.cursor_view.set(Some(CursorView {
+                view_projection: vp,
+                parallax: [parallax_dx, parallax_dy],
+                visible: [vis_w, vis_h],
+            }));
+        }
 
         let (view_right, view_up, view_forward) = if let Some((_, act_eye, act_center, act_up)) =
             persp_cam_frame
@@ -6601,7 +6789,6 @@ impl SceneRenderer {
             let layer_color = layer.color.get();
             let layer_origin = layer.origin.get();
             let layer_scale = layer.scale.get();
-            let layer_angles = layer.angles.get();
             let mut puppet_blend_overrides: Vec<Option<f32>> = Vec::new();
             if !layer.scripts.puppet_blends.is_empty()
                 && let Some(rig) = &layer.puppet_rig
@@ -6658,16 +6845,7 @@ impl SceneRenderer {
                 ]);
                 Mat4::mul(layer.parent_transform.get(), billboard)
             } else {
-                let px = layer_origin[0] + parallax_dx * layer.parallax_depth[0];
-                let py = layer_origin[1] + parallax_dy * layer.parallax_depth[1];
-                let local = Mat4::mul(
-                    Mat4::translate(px, py, layer_origin[2]),
-                    Mat4::mul(
-                        Mat4::rotate_euler_xyz(layer_angles[0], layer_angles[1], layer_angles[2]),
-                        Mat4::scale(layer_scale[0], layer_scale[1], layer_scale[2]),
-                    ),
-                );
-                Mat4::mul(layer.parent_transform.get(), local)
+                layer.flat_model([parallax_dx, parallax_dy])
             };
             let world_mvp = Mat4::mul(vp, model);
 
@@ -12468,6 +12646,108 @@ void main() {
         // A user option that starts as `false`, whose script then shows the window.
         let from_properties = r#"{ "value": false, "script": "export function applyUserProperties(p) { thisLayer.visible = true; }" }"#;
         assert_eq!(child_text_shown(from_properties), [true, true]);
+    }
+
+    /// Scene of 200x100 with shortcut buttons. `extra` is added to the last button, `top`.
+    fn shortcut_scene(extra: &str) -> (GpuContext, SceneRenderer) {
+        let cfg = GpuContextConfig::default();
+        let instance = GpuContext::create_instance(cfg);
+        let gpu = GpuContext::new(instance, None, cfg).expect("headless gpu");
+        let button = |id: u32, name: &str, placement: &str| {
+            format!(
+                r#"{{ "id": {id}, "name": "{name}", "image": "models/bg.json", {placement},
+                     "alpha": {{ "value": 0.0, "script":
+                     "export function cursorClick() {{ engine.openUserShortcut('{name}'); }}" }} }}"#
+            )
+        };
+        let scene_json = format!(
+            r#"{{
+                "general": {{ "orthogonalprojection": {{ "width": 200, "height": 100 }} }},
+                "objects": [
+                    {{ "id": 9, "name": "Group", "origin": "150 50 0", "scale": "2 2 1" }},
+                    {}, {}, {}
+                ]
+            }}"#,
+            button(1, "left", r#""origin": "50 50 0", "size": "60 20""#),
+            // In the scene: centered at (150, 50), 40 wide and 60 high after the quarter turn.
+            button(
+                2,
+                "child",
+                r#""parent": 9, "origin": "0 0 0", "size": "30 20", "angles": "0 0 1.5708""#
+            ),
+            button(
+                3,
+                "top",
+                &format!(r#""origin": "30 50 0", "size": "20 20"{extra}"#)
+            ),
+        );
+        let texture = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[255; 64]);
+        let pkg_bytes = build_synthetic_pkg(
+            "PKGV0002",
+            &[
+                ("scene.json", scene_json.as_bytes()),
+                ("models/bg.json", br#"{ "material": "materials/bg.json" }"#),
+                (
+                    "materials/bg.json",
+                    br#"{ "passes": [{ "shader": "genericimage2", "textures": ["bg"] }] }"#,
+                ),
+                ("materials/bg.tex", &texture),
+            ],
+        );
+        let bound = || serde_json::json!({ "isbound": true });
+        let assets = SceneAssetSource::from_parts(
+            Some(PkgArchive::from_bytes(pkg_bytes).unwrap()),
+            None,
+            None,
+        )
+        .with_user_property_overrides(
+            ["left", "child", "top"]
+                .map(|name| (name.to_string(), bound()))
+                .into(),
+        );
+        let renderer = SceneRenderer::load_offscreen(&gpu, &assets).expect("load scene");
+        renderer
+            .render_to_rgba(&gpu, 200, 100, 0.1, Some((0.5, 0.5)))
+            .unwrap();
+        (gpu, renderer)
+    }
+
+    /// Clicks on scene pixel `(x, y)`, counted from the top left corner.
+    fn click(renderer: &SceneRenderer, x: f32, y: f32) -> Option<String> {
+        renderer.dispatch_cursor_down(x / 200.0, y / 100.0);
+        renderer.dispatch_cursor_up(x / 200.0, y / 100.0);
+        renderer.take_shortcut_request()
+    }
+
+    #[test]
+    fn clicks_reach_the_layer_drawn_under_the_cursor() {
+        let (_gpu, renderer) = shortcut_scene("");
+        let opened = |x, y| click(&renderer, x, y);
+        assert_eq!(opened(78.0, 50.0).as_deref(), Some("left"));
+        assert_eq!(opened(82.0, 50.0), None);
+        assert_eq!(opened(50.0, 62.0), None);
+        // Scaled by its parent and turned by itself.
+        assert_eq!(opened(150.0, 78.0).as_deref(), Some("child"));
+        assert_eq!(opened(168.0, 50.0).as_deref(), Some("child"));
+        assert_eq!(opened(172.0, 50.0), None);
+
+        renderer.dispatch_cursor_down(0.25, 0.5);
+        renderer.dispatch_cursor_up(0.75, 0.5);
+        assert_eq!(renderer.take_shortcut_request(), None);
+        renderer.dispatch_cursor_down(0.25, 0.5);
+        renderer.dispatch_cursor_outside(0.25, 0.5, true);
+        assert_eq!(renderer.take_shortcut_request(), None);
+    }
+
+    #[test]
+    fn layers_can_hide_others_from_the_cursor_or_ignore_it() {
+        let blocking = shortcut_scene(r#", "disablepropagation": true"#).1;
+        assert_eq!(click(&blocking, 30.0, 50.0).as_deref(), Some("top"));
+        assert_eq!(click(&blocking, 60.0, 50.0).as_deref(), Some("left"));
+        let ignored = shortcut_scene(r#", "solid": false, "disablepropagation": true"#).1;
+        assert_eq!(click(&ignored, 30.0, 50.0).as_deref(), Some("left"));
+        let hidden = shortcut_scene(r#", "visible": false, "disablepropagation": true"#).1;
+        assert_eq!(click(&hidden, 30.0, 50.0).as_deref(), Some("left"));
     }
 
     #[test]

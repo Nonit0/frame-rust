@@ -651,5 +651,18 @@
   "yt.downloadFromGithubTitle.linux": "打开 yt-dlp 官方 GitHub Releases 页面",
   "settings.quickFirefoxLinux": "firefox · 保持运行",
   "settings.quickObsLinux": "obs · 暂停",
-  "settings.quickVlcLinux": "vlc · 静音"
+  "settings.quickVlcLinux": "vlc · 静音",
+  "dialog.shortcutFile": "选择文件或程序",
+  "dialog.shortcutFolder": "选择文件夹",
+  "shortcut.none": "不执行任何操作",
+  "shortcut.file": "打开文件或程序",
+  "shortcut.folder": "打开文件夹",
+  "shortcut.web": "打开网站",
+  "shortcut.command": "运行命令",
+  "shortcut.filePath": "文件路径",
+  "shortcut.folderPath": "文件夹路径",
+  "shortcut.address": "网站地址",
+  "shortcut.commandLine": "命令",
+  "shortcut.arguments": "程序参数（可选）",
+  "shortcut.hint": "选择点击此壁纸各部分时要打开的内容。请仅使用您信任的程序、网址和命令。"
 }

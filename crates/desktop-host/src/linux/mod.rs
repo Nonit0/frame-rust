@@ -34,6 +34,7 @@ use crate::{DesktopHostError, Result};
 
 pub use layer_shell::wallpaper_covers_desktop_icons;
 pub use pointer::poll_left_mouse_button;
+pub(crate) use process::LAUNCHER_THREAD;
 pub use process::{
     lower_process_priority_below_normal, lower_process_tree_priority_below_normal,
     signal_named_event, trim_process_tree_working_sets, trim_process_working_set,

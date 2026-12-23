@@ -8,6 +8,10 @@ use rustix::process::{Pid, setpriority_process};
 /// Nice value of a settled wallpaper worker, the counterpart of `BELOW_NORMAL_PRIORITY_CLASS`.
 const BACKGROUND_NICE: i32 = 10;
 
+/// Name of the thread that starts the programs the user opens from a wallpaper. It keeps its
+/// priority, because they inherit it.
+pub(crate) const LAUNCHER_THREAD: &str = "launcher";
+
 /// Creates the file `name` so a supervisor watching that path knows that frame 1 is on screen.
 ///
 /// Linux has no named kernel events; the supervisor passes an absolute path in a private runtime
@@ -80,6 +84,10 @@ fn children_of(pid: u32) -> Vec<u32> {
 /// Sets the background nice value on each thread: Linux keeps it per thread, not per process.
 fn lower_threads_of(pid: u32) {
     for tid in threads_of(pid) {
+        let name = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"));
+        if name.is_ok_and(|name| name.trim_end() == LAUNCHER_THREAD) {
+            continue;
+        }
         let tid = i32::try_from(tid).ok().and_then(Pid::from_raw);
         let _ = setpriority_process(tid, BACKGROUND_NICE);
     }

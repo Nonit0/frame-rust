@@ -916,6 +916,10 @@ html, body {
 .wp-audio-card .is-muted-row { opacity: 0.48; pointer-events: none; }
 .prop-slider-wrap { display: flex; align-items: center; gap: 10px; }
 .mono-val { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-secondary); min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
+.prop-shortcut-fields { display: flex; flex-direction: column; gap: 6px; }
+.prop-shortcut-fields[hidden] { display: none; }
+.prop-path-wrap { display: flex; align-items: center; gap: 6px; }
+.prop-path-wrap .win-input { flex: 1; min-width: 0; }
 .color-ctrl { display: inline-flex; align-items: center; gap: 8px; }
 .color-ctrl input[type="color"] { width: 30px; height: 24px; padding: 0; border: 1px solid var(--stroke-strong); border-radius: 4px; background: transparent; cursor: pointer; }
 .props-footer { display: flex; gap: 8px; padding-top: 6px; }

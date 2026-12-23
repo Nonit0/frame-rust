@@ -95,17 +95,31 @@ impl SceneAssetSource {
         &self,
     ) -> std::collections::BTreeMap<String, serde_json::Value> {
         let mut props = std::collections::BTreeMap::new();
+        let mut shortcuts = Vec::new();
         if let Some(dir) = &self.scene_dir
             && let Ok(proj) = frame_scene::WallpaperProject::load_from_dir(dir)
         {
             for (k, prop) in proj.all_properties() {
-                if !prop.value.is_null() {
+                if frame_scene::is_user_shortcut(&prop.property_type) {
+                    shortcuts.push(k.clone());
+                } else if !prop.value.is_null() {
                     props.insert(k.clone(), prop.value.clone());
                 }
             }
         }
         for (k, v) in &self.property_overrides {
             props.insert(k.clone(), v.clone());
+        }
+        // Scripts see whether a shortcut is set, as an object. The target in `project.json` is
+        // ignored: only the user can choose what a click opens.
+        for key in shortcuts {
+            let saved = self
+                .property_overrides
+                .get(&key)
+                .and_then(serde_json::Value::as_str)
+                .and_then(frame_scene::UserShortcut::parse);
+            let value = frame_scene::UserShortcut::script_value(saved.as_ref());
+            props.insert(key, value);
         }
         props
     }
@@ -595,6 +609,30 @@ mod tests {
             .expect("trailing space in texture stem must resolve");
         assert_eq!(path, "materials/Layer Name .tex");
         assert_eq!(bytes, b"SPACEDTEX");
+    }
+
+    #[test]
+    fn scripts_see_only_the_shortcuts_the_user_set() {
+        let dir = std::env::temp_dir().join(format!("frame_rust_shortcut_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("project.json"),
+            br#"{ "type": "scene", "file": "scene.json", "general": { "properties": {
+                "one": { "type": "usershortcut", "value": "cmd:from the wallpaper" },
+                "two": { "type": "usershortcut", "value": "" }
+            } } }"#,
+        )
+        .unwrap();
+        let src = SceneAssetSource::from_parts(None, Some(dir.clone()), None)
+            .with_user_property_overrides(
+                [("two".to_string(), serde_json::json!("web:example.org"))].into(),
+            );
+        let props = src.load_user_property_defaults();
+        let _ = fs::remove_dir_all(dir);
+        assert_eq!(props["one"]["isbound"], false);
+        assert_eq!(props["one"]["file"], "");
+        assert_eq!(props["two"]["isbound"], true);
+        assert_eq!(props["two"]["commandtype"], "web");
     }
 
     #[cfg(target_os = "linux")]

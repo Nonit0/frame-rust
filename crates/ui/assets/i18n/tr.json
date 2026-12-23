@@ -651,5 +651,18 @@
   "yt.downloadFromGithubTitle.linux": "Resmi yt-dlp GitHub Sürümleri sayfasını aç",
   "settings.quickFirefoxLinux": "firefox · Çalışmaya Devam Et",
   "settings.quickObsLinux": "obs · Duraklat",
-  "settings.quickVlcLinux": "vlc · Sesi Kapat"
+  "settings.quickVlcLinux": "vlc · Sesi Kapat",
+  "dialog.shortcutFile": "Bir dosya veya program seçin",
+  "dialog.shortcutFolder": "Bir klasör seçin",
+  "shortcut.none": "Hiçbir şey yapma",
+  "shortcut.file": "Dosya veya program aç",
+  "shortcut.folder": "Klasör aç",
+  "shortcut.web": "Web sitesi aç",
+  "shortcut.command": "Komut çalıştır",
+  "shortcut.filePath": "Dosya yolu",
+  "shortcut.folderPath": "Klasör yolu",
+  "shortcut.address": "Web sitesi adresi",
+  "shortcut.commandLine": "Komut",
+  "shortcut.arguments": "Program parametreleri (isteğe bağlı)",
+  "shortcut.hint": "Bu duvar kağıdının her bölümüne tıkladığınızda neyin açılacağını seçin. Yalnızca güvendiğiniz programları, adresleri ve komutları kullanın."
 }

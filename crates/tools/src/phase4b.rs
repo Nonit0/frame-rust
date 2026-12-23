@@ -303,12 +303,31 @@ pub(crate) fn cmd_compare(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Clicks closer than this open a shortcut once: people double-click on desktops.
+#[cfg(any(windows, target_os = "linux"))]
+const SHORTCUT_PAUSE: Duration = Duration::from_millis(600);
+
+#[cfg(any(windows, target_os = "linux"))]
+fn launch_target(shortcut: &frame_scene::UserShortcut) -> frame_desktop_host::LaunchTarget {
+    use frame_desktop_host::LaunchTarget;
+    use frame_scene::UserShortcut;
+    match shortcut.clone() {
+        UserShortcut::File { path, arguments } => LaunchTarget::File { path, arguments },
+        UserShortcut::Directory(location) | UserShortcut::Web(location) => {
+            LaunchTarget::Location(location)
+        }
+        UserShortcut::Command(line) => LaunchTarget::Command(line),
+    }
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 struct SceneRenderBundle {
     // Field declaration order matters: drop surfaces & renderer before gpu!
     surfaces: HashMap<String, SceneMonitorSurface>,
     renderer: SceneRenderer,
     gpu: GpuContext,
+    /// What the user has set for the wallpaper's shortcuts.
+    shortcuts: std::collections::BTreeMap<String, frame_scene::UserShortcut>,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -394,6 +413,7 @@ impl SceneRenderBundle {
             SceneAssetSource::open(scene_path, we_assets).map_err(|e| e.to_string())?;
         let mut quality = SceneQualityConfig::default();
         let mut merged_overrides = std::collections::BTreeMap::new();
+        let mut saved = std::collections::BTreeMap::new();
         if let Some(pdir) = preset_dir
             && let Ok(pproj) = frame_scene::WallpaperProject::load_from_dir(pdir)
         {
@@ -406,11 +426,30 @@ impl SceneRenderBundle {
             let disp = settings.display_override_for_path(preset_dir.unwrap_or(scene_path));
             quality.alignment = SceneAlignment::parse(&disp.alignment);
             quality.color = frame_render::ColorAdjustments::from_display_override(&disp);
-            merged_overrides.extend(settings.property_overrides_for_path(scene_path));
+            saved.extend(settings.property_overrides_for_path(scene_path));
             if let Some(pdir) = preset_dir {
-                merged_overrides.extend(settings.property_overrides_for_path(pdir));
+                saved.extend(settings.property_overrides_for_path(pdir));
             }
         }
+        let project_dir = if scene_path.is_dir() {
+            Some(scene_path)
+        } else {
+            scene_path.parent()
+        };
+        let mut shortcuts = std::collections::BTreeMap::new();
+        if let Some(project) =
+            project_dir.and_then(|dir| frame_scene::WallpaperProject::load_from_dir(dir).ok())
+        {
+            shortcuts = frame_scene::user_shortcuts(&project, &saved);
+            // A preset cannot choose what a click opens either.
+            merged_overrides.retain(|key, _| {
+                !project
+                    .all_properties()
+                    .get(key)
+                    .is_some_and(|prop| frame_scene::is_user_shortcut(&prop.property_type))
+            });
+        }
+        merged_overrides.extend(saved);
         if !merged_overrides.is_empty() {
             assets = assets.with_user_property_overrides(merged_overrides);
         }
@@ -430,6 +469,7 @@ impl SceneRenderBundle {
             surfaces,
             renderer,
             gpu,
+            shortcuts,
         })
     }
 
@@ -666,9 +706,15 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     let mut was_all_paused = false;
     let mut static_frame_painted = false;
     let mut priority_lowered = false;
+    // Before the priority is lowered: programs opened from the wallpaper must not inherit it.
+    let launcher = frame_desktop_host::Launcher::start()
+        .inspect_err(|err| eprintln!("Shortcuts are disabled: {err}"))
+        .ok();
     let mut windows_revealed = ready_event.is_none();
     let mut next_frame = Instant::now();
     let mut prev_lbutton_down = false;
+    let mut cursor_inside = false;
+    let mut last_shortcut: Option<Instant> = None;
     let mut prev_cursor_xy: Option<(i32, i32)> = None;
     // Enable hardware-latched Raw Input button capture on-demand for interactive scenes
     // (either SceneScript cursor handlers or `g_PointerState` shaders such as `cursorripple`).
@@ -970,11 +1016,26 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                         .dispatch_cursor_up(c.normalized_xy.0, c.normalized_xy.1);
                 }
                 prev_lbutton_down = lbutton_down;
+                cursor_inside = true;
             } else {
                 bundle.renderer.set_pointer_buttons(false, false);
-                if !lbutton_down {
-                    prev_lbutton_down = false;
+                let released = prev_lbutton_down && !lbutton_down;
+                if cursor_inside || released {
+                    let (x, y) = cursor.as_ref().map_or((0.5, 0.5), |c| c.normalized_xy);
+                    bundle.renderer.dispatch_cursor_outside(x, y, !lbutton_down);
+                    cursor_inside = false;
+                    prev_cursor_xy = None;
                 }
+                // A button pressed over a window and released here is a drag, not a click.
+                prev_lbutton_down = lbutton_down;
+            }
+            if let Some(key) = bundle.renderer.take_shortcut_request()
+                && last_shortcut.is_none_or(|at: Instant| at.elapsed() >= SHORTCUT_PAUSE)
+                && let Some(shortcut) = bundle.shortcuts.get(&key)
+                && let Some(launcher) = &launcher
+            {
+                last_shortcut = Some(Instant::now());
+                launcher.open(launch_target(shortcut));
             }
         } else if let Some(ref c) = cursor
             && c.over_desktop

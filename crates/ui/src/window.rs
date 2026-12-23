@@ -28,8 +28,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
-    IFileOpenDialog, SIGDN_FILESYSPATH,
+    FILEOPENDIALOGOPTIONS, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -514,12 +514,26 @@ pub fn pick_wallpaper_file_dialog(owner: Option<HWND>, language: &str) -> Option
 /// Opens a native Windows 11 File Explorer folder picker dialog (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
 #[must_use]
 pub fn pick_folder_dialog(owner: Option<HWND>, title: &str) -> Option<PathBuf> {
+    pick_path_dialog(owner, title, FOS_PICKFOLDERS)
+}
+
+/// Opens a native file picker dialog for any file.
+#[must_use]
+pub fn pick_file_dialog(owner: Option<HWND>, title: &str) -> Option<PathBuf> {
+    pick_path_dialog(owner, title, FOS_FILEMUSTEXIST)
+}
+
+fn pick_path_dialog(
+    owner: Option<HWND>,
+    title: &str,
+    kind: FILEOPENDIALOGOPTIONS,
+) -> Option<PathBuf> {
     // SAFETY: Caller runs on an STA COM-initialized UI thread; COM interfaces release on drop.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let opts = dialog.GetOptions().ok()?;
-        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let _ = dialog.SetOptions(opts | kind | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
         let title_wide = encode_wide(title);
         let _ = dialog.SetTitle(PCWSTR::from_raw(title_wide.as_ptr()));
         dialog.Show(owner).ok()?;

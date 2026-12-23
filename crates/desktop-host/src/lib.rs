@@ -19,6 +19,8 @@ pub mod host;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod input;
 #[cfg(any(windows, target_os = "linux"))]
+pub mod launch;
+#[cfg(any(windows, target_os = "linux"))]
 pub mod monitor;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod pause;
@@ -50,6 +52,8 @@ pub use host::{DesktopHost, DesktopHostConfig};
 pub use input::{CursorSnapshot, project_cursor_to_monitors};
 #[cfg(windows)]
 pub use input::{poll_left_mouse_button, register_raw_mouse_input, sample_cursor_snapshot};
+#[cfg(any(windows, target_os = "linux"))]
+pub use launch::{LaunchTarget, Launcher};
 #[cfg(any(windows, target_os = "linux"))]
 pub use monitor::{DEFAULT_DPI, MonitorInfo, MonitorTopologyDiff, PixelRect};
 #[cfg(windows)]

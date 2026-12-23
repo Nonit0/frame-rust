@@ -66,7 +66,7 @@ Not available on Linux: Windows applications as wallpapers and automatic updates
 
 | Format | Support |
 | --- | --- |
-| **Scenes** | Wallpaper Engine `.pkg` and `scene.json`: effects, particles, puppet warp, 3D models, SceneScript, audio reaction. Complex scenes can look different from Wallpaper Engine. |
+| **Scenes** | Wallpaper Engine `.pkg` and `scene.json`: effects, particles, puppet warp, 3D models, SceneScript, audio reaction, clickable shortcuts to programs and websites. Complex scenes can look different from Wallpaper Engine. |
 | **Video and images** | MP4, MKV, WebM, MOV, AVI, GIF, PNG, JPG and WebP through `libmpv`, decoded by the GPU where the driver allows it |
 | **Web** | HTML pages with the Wallpaper Engine API, in WebKitGTK. Pages made for Chromium can look different. |
 | **Live2D** | Cubism 3, 4 and 5 models (`.model3.json`, `.zip`, `.7z`) |

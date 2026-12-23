@@ -2521,6 +2521,124 @@
     }, 120);
   }
 
+  const SHORTCUT_KINDS = ["file", "directory", "web", "cmd"];
+
+  // A shortcut is saved as "kind:target"; files can add "|arguments".
+  function parseShortcut(value) {
+    const raw = typeof value === "string" ? value : "";
+    const colon = raw.indexOf(":");
+    const kind = raw.slice(0, Math.max(colon, 0));
+    if (!SHORTCUT_KINDS.includes(kind)) return { kind: "", target: "", args: "" };
+    const target = raw.slice(colon + 1);
+    const bar = kind === "file" ? target.indexOf("|") : -1;
+    return bar < 0
+      ? { kind, target, args: "" }
+      : { kind, target: target.slice(0, bar), args: target.slice(bar + 1) };
+  }
+
+  function formatShortcut({ kind, target, args }) {
+    if (!kind) return "";
+    return `${kind}:${target}${kind === "file" && args ? `|${args}` : ""}`;
+  }
+
+  function buildShortcutEditor(wp, prop, currentVal, row) {
+    const shortcut = parseShortcut(currentVal);
+    const save = () => {
+      state.draftProps[prop.key] = formatShortcut(shortcut);
+      commitProps(wp);
+    };
+    const kinds = [
+      ["", t("shortcut.none", "Do nothing")],
+      ["file", t("shortcut.file", "Open a file or program")],
+      ["directory", t("shortcut.folder", "Open a folder")],
+      ["web", t("shortcut.web", "Open a website")],
+      ["cmd", t("shortcut.command", "Run a command")],
+    ];
+    const sel = document.createElement("select");
+    sel.className = "win-select";
+    sel.setAttribute("aria-label", prop.label);
+    for (const [value, label] of kinds) {
+      const el = document.createElement("option");
+      el.value = value;
+      el.textContent = label;
+      el.selected = value === shortcut.kind;
+      sel.appendChild(el);
+    }
+    sel.addEventListener("change", () => {
+      shortcut.kind = sel.value;
+      shortcut.target = "";
+      shortcut.args = "";
+      renderFields();
+      save();
+    });
+    const fields = document.createElement("div");
+    fields.className = "prop-shortcut-fields";
+
+    const textField = (name, label, placeholder) => {
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "win-input";
+      inp.value = shortcut[name];
+      inp.placeholder = placeholder;
+      inp.setAttribute("aria-label", `${prop.label}: ${label}`);
+      inp.addEventListener("input", () => {
+        shortcut[name] = inp.value;
+        state.draftProps[prop.key] = formatShortcut(shortcut);
+      });
+      inp.addEventListener("change", save);
+      return inp;
+    };
+
+    function renderFields() {
+      fields.replaceChildren();
+      fields.hidden = !shortcut.kind;
+      if (!shortcut.kind) return;
+      const wrap = document.createElement("div");
+      wrap.className = "prop-path-wrap";
+      const hints = {
+        file: t("shortcut.filePath", "File path"),
+        directory: t("shortcut.folderPath", "Folder path"),
+        web: t("shortcut.address", "Website address"),
+        cmd: t("shortcut.commandLine", "Command"),
+      };
+      const hint = hints[shortcut.kind];
+      wrap.appendChild(textField("target", hint, hint));
+      if (shortcut.kind === "file" || shortcut.kind === "directory") {
+        const folder = shortcut.kind === "directory";
+        const browse = document.createElement("button");
+        browse.type = "button";
+        browse.className = "win-btn btn-sm";
+        browse.textContent = t("settings.browse", "Browse…");
+        browse.addEventListener("click", () => {
+          state.shortcutPick = { path: wp.path, key: prop.key, kind: shortcut.kind };
+          post({ cmd: "pickShortcutPath", folder });
+        });
+        wrap.appendChild(browse);
+      }
+      fields.appendChild(wrap);
+      if (shortcut.kind === "file") {
+        const label = t("shortcut.arguments", "Program arguments (optional)");
+        fields.appendChild(textField("args", label, label));
+      }
+    }
+
+    renderFields();
+    row.appendChild(sel);
+    row.appendChild(fields);
+  }
+
+  window.__framePickedPath = function (path) {
+    const pick = state.shortcutPick;
+    state.shortcutPick = null;
+    const wp = state.library.find((w) => w.key === state.selectedKey);
+    if (!pick || !wp || wp.path !== pick.path) return;
+    const { kind, args } = parseShortcut(state.draftProps[pick.key]);
+    if (kind !== pick.kind) return;
+    state.draftProps[pick.key] = formatShortcut({ kind, target: path, args });
+    commitProps(wp);
+    renderPropertiesEditor(wp);
+  };
+
   function renderPropertiesEditor(wp) {
     const list = document.getElementById("props-list");
     const countEl = document.getElementById("props-count");
@@ -2643,6 +2761,18 @@
           commitProps(wp);
         });
         row.appendChild(sel);
+      } else if (prop.propType === "usershortcut") {
+        row.classList.add("is-stacked");
+        if (!list.querySelector(".shortcut-hint")) {
+          const hint = document.createElement("p");
+          hint.className = "ws-hint shortcut-hint";
+          hint.textContent = t(
+            "shortcut.hint",
+            "Choose what opens when you click each part of this wallpaper. Only use programs, addresses and commands you trust."
+          );
+          list.appendChild(hint);
+        }
+        buildShortcutEditor(wp, prop, currentVal, row);
       } else {
         row.classList.add("is-stacked");
         const inp = document.createElement("input");

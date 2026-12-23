@@ -290,6 +290,9 @@ globalThis.__weLayerList = [];
 globalThis.__weMutatedLayers = Object.create(null);
 globalThis.__weLayerOps = [];
 globalThis.__weSoundTriggers = [];
+globalThis.__weShortcutRequests = [];
+globalThis.__weShortcutAllowed = false;
+globalThis.__weShortcutUsed = false;
 globalThis.__weNextDynId = 1;
 
 globalThis.localStorage = (function() {
@@ -565,15 +568,23 @@ globalThis.__weTakeLayerMutations = function() {
 };
 
 globalThis.__weTakeSceneOps = function() {
-    if (globalThis.__weLayerOps.length === 0 && globalThis.__weSoundTriggers.length === 0) {
+    // A handler stopped by the time limit never gets to clear this.
+    globalThis.__weShortcutAllowed = false;
+    if (
+        globalThis.__weLayerOps.length === 0 &&
+        globalThis.__weSoundTriggers.length === 0 &&
+        globalThis.__weShortcutRequests.length === 0
+    ) {
         return null;
     }
     const payload = {
         layerOps: globalThis.__weLayerOps,
         soundTriggers: globalThis.__weSoundTriggers,
+        shortcuts: globalThis.__weShortcutRequests,
     };
     globalThis.__weLayerOps = [];
     globalThis.__weSoundTriggers = [];
+    globalThis.__weShortcutRequests = [];
     return JSON.stringify(payload);
 };
 
@@ -594,7 +605,20 @@ globalThis.engine = {
     isRunningInEditor() { return false; },
     isLandscape() { return this.canvasSize.x >= this.canvasSize.y; },
     isPortrait() { return this.canvasSize.y > this.canvasSize.x; },
-    openUserShortcut() {},
+    openUserShortcut(name) {
+        if (!globalThis.__weShortcutAllowed) {
+            throw new Error('openUserShortcut needs a cursorClick, cursorDown or cursorUp event');
+        }
+        if (globalThis.__weShortcutUsed) {
+            throw new Error('openUserShortcut can open one shortcut per click');
+        }
+        const key = String(name);
+        const property = globalThis.engine.userProperties[key];
+        if (!property || property.isbound !== true) return false;
+        globalThis.__weShortcutUsed = true;
+        globalThis.__weShortcutRequests.push(key);
+        return true;
+    },
     vram: 4096,
     get timeOfDay() {
         const d = new Date();
@@ -766,36 +790,71 @@ globalThis.__weDispatchMedia = function(propsEvent, playbackState, positionSec, 
     }
 };
 
-globalThis.__weDispatchCursorDown = function(wx, wy, wz) {
-    globalThis.input.cursorLeftDown = true;
-    const ev = {
+// `hits` says which layers are under the cursor: an object from layer name to boolean, `false` when
+// the cursor is outside the wallpaper, or `null` when unknown. Layers the renderer cannot measure
+// are missing from the object and count as hit.
+globalThis.__weIsHit = function(rec, hits) {
+    if (hits === false) return false;
+    if (!hits || !rec.layer) return true;
+    return hits[rec.layer.name] !== false;
+};
+
+globalThis.__weIsHovered = function(rec, wx, wy, hits) {
+    const measured = hits === false || (hits && rec.layer && rec.layer.name in hits);
+    return measured
+        ? globalThis.__weIsHit(rec, hits)
+        : globalThis.__weHitTestLayer(rec.layer, wx, wy);
+};
+
+globalThis.__weCursorEvent = function(wx, wy, wz) {
+    return {
         worldPosition: new Vec3(wx, wy, wz),
         rawPosition: new Vec2(wx, wy),
     };
+};
+
+// Runs a press or release handler, the only places where `openUserShortcut` is allowed.
+globalThis.__weRunPressHandler = function(handler, ev, canOpenShortcuts) {
+    if (!handler) return;
+    globalThis.__weShortcutAllowed = canOpenShortcuts;
+    try { handler(ev); } catch (_) {}
+    globalThis.__weShortcutAllowed = false;
+};
+
+globalThis.__weDispatchCursorDown = function(wx, wy, wz, hits) {
+    globalThis.input.cursorLeftDown = true;
+    globalThis.__weShortcutUsed = false;
+    const ev = globalThis.__weCursorEvent(wx, wy, wz);
     for (let i = 0; i < globalThis.__weScripts.length; i++) {
         const rec = globalThis.__weScripts[i];
         if (!rec) continue;
-        if (rec.cursorDown) {
-            try { rec.cursorDown(ev); } catch (_) {}
-        }
-        if (rec.cursorClick) {
-            try { rec.cursorClick(ev); } catch (_) {}
-        }
+        rec._pressed = globalThis.__weIsHit(rec, hits);
+        rec._pressedAway = false;
+        if (rec._pressed) globalThis.__weRunPressHandler(rec.cursorDown, ev, true);
+    }
+    // Games with a single control (Dino Run) can be played by pressing anywhere.
+    const pressable = globalThis.__weScripts.filter(
+        (rec) => rec && (rec.cursorDown || rec.cursorUp || rec.cursorClick)
+    );
+    if (hits !== false && pressable.length === 1 && !pressable[0]._pressed) {
+        pressable[0]._pressedAway = true;
+        globalThis.__weRunPressHandler(pressable[0].cursorDown, ev, false);
     }
 };
 
-globalThis.__weDispatchCursorUp = function(wx, wy, wz) {
+globalThis.__weDispatchCursorUp = function(wx, wy, wz, hits) {
     globalThis.input.cursorLeftDown = false;
-    const ev = {
-        worldPosition: new Vec3(wx, wy, wz),
-        rawPosition: new Vec2(wx, wy),
-    };
+    const ev = globalThis.__weCursorEvent(wx, wy, wz);
     for (let i = 0; i < globalThis.__weScripts.length; i++) {
         const rec = globalThis.__weScripts[i];
         if (!rec) continue;
-        if (rec.cursorUp) {
-            try { rec.cursorUp(ev); } catch (_) {}
-        }
+        const hit = globalThis.__weIsHit(rec, hits);
+        const pressed = rec._pressed;
+        const away = rec._pressedAway;
+        rec._pressed = false;
+        rec._pressedAway = false;
+        if (hit || pressed || away) globalThis.__weRunPressHandler(rec.cursorUp, ev, !away);
+        if (hit && pressed) globalThis.__weRunPressHandler(rec.cursorClick, ev, true);
     }
 };
 
@@ -811,19 +870,16 @@ globalThis.__weHitTestLayer = function(layer, wx, wy) {
     return Math.abs(wx - layer.origin.x) <= hw && Math.abs(wy - layer.origin.y) <= hh;
 };
 
-globalThis.__weDispatchCursorMove = function(wx, wy, wz) {
-    const ev = {
-        worldPosition: new Vec3(wx, wy, wz),
-        rawPosition: new Vec2(wx, wy),
-    };
+globalThis.__weDispatchCursorMove = function(wx, wy, wz, hits) {
+    const ev = globalThis.__weCursorEvent(wx, wy, wz);
     for (let i = 0; i < globalThis.__weScripts.length; i++) {
         const rec = globalThis.__weScripts[i];
         if (!rec) continue;
-        if (rec.cursorMove) {
+        if (rec.cursorMove && (rec._pressed || globalThis.__weIsHit(rec, hits))) {
             try { rec.cursorMove(ev); } catch (_) {}
         }
         if (rec.cursorEnter || rec.cursorLeave) {
-            const inside = globalThis.__weHitTestLayer(rec.layer, wx, wy);
+            const inside = globalThis.__weIsHovered(rec, wx, wy, hits);
             if (inside && !rec._hovered) {
                 rec._hovered = true;
                 if (rec.cursorEnter) {
@@ -939,6 +995,8 @@ pub(crate) fn wrap_scenescript_factory(source: &str) -> String {
              cursorLeave: typeof cursorLeave === 'function' ? cursorLeave : null,\n\
              layer: thisLayer,\n\
              _hovered: false,\n\
+             _pressed: false,\n\
+             _pressedAway: false,\n\
              mediaPropertiesChanged: typeof mediaPropertiesChanged === 'function' ? mediaPropertiesChanged : null,\n\
              mediaPlaybackChanged: typeof mediaPlaybackChanged === 'function' ? mediaPlaybackChanged : null,\n\
              mediaTimelineChanged: typeof mediaTimelineChanged === 'function' ? mediaTimelineChanged : null,\n\
