@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.23.1"
 frame-audio = { path = "../audio" }
 frame-pkg = { path = "../pkg" }
 frame-render = { path = "../render" }

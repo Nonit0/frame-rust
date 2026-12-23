@@ -12,8 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use frame_audio::{AudioSpectrumSnapshot, MediaMetadataSnapshot};
+use frame_audio::{AudioSpectrumSnapshot, MediaMetadataSnapshot, SoundAction, SoundCommand};
 use rquickjs::{Context, Function, Object, Runtime, Value as JsValue};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::preamble::{PREAMBLE_JS, wrap_scenescript_factory};
@@ -142,10 +143,61 @@ pub enum ScriptLayerOp {
 pub struct SceneScriptOps {
     /// Ordered dynamic layer create/destroy/sort commands.
     pub layer_ops: Vec<ScriptLayerOp>,
-    /// Sound layer names triggered via `layer.play()`.
-    pub sound_triggers: Vec<String>,
+    /// Sound layers that scripts started, stopped or made louder.
+    pub sounds: Vec<SoundCommand>,
+    /// Timeline animations that scripts started, stopped or moved.
+    pub animations: Vec<ScriptAnimationState>,
     /// Keys of the user shortcuts scripts asked to open (`engine.openUserShortcut`).
     pub shortcuts: Vec<String>,
+}
+
+/// A timeline animation that scripts can control with `getAnimation()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptAnimation {
+    /// Label of the property it moves, the same one given to
+    /// [`SceneScriptEngine::compile_property`].
+    pub key: String,
+    /// Name given to it in the editor.
+    pub name: String,
+    /// Frames per second.
+    pub fps: f32,
+    /// Length in frames.
+    pub length: f32,
+    /// `"loop"`, `"mirror"` or `"single"`.
+    pub mode: &'static str,
+    /// Whether it starts by itself.
+    pub playing: bool,
+}
+
+/// State of a [`ScriptAnimation`] after a script changed it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ScriptAnimationState {
+    /// See [`ScriptAnimation::key`].
+    pub key: String,
+    /// Current frame.
+    pub frame: f32,
+    /// Speed, `1.0` by default.
+    pub rate: f32,
+    /// Whether it advances.
+    pub playing: bool,
+}
+
+/// Album art of the media that is playing, for `mediaThumbnailChanged`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaThumbnailInfo {
+    /// Whether there is any art. Without it, colors are zero.
+    pub has_thumbnail: bool,
+    /// Main color (`0.0..=1.0` per channel, like the others).
+    pub primary_color: [f32; 3],
+    /// Second color.
+    pub secondary_color: [f32; 3],
+    /// Third color.
+    pub tertiary_color: [f32; 3],
+    /// Readable over the main color.
+    pub text_color: [f32; 3],
+    /// Black or white, whichever contrasts more with the main color.
+    pub high_contrast_color: [f32; 3],
 }
 
 /// Which layers are under the cursor when an event is dispatched.
@@ -294,6 +346,44 @@ impl SceneScriptEngine {
             reg.call::<_, JsValue>((data,))
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
             Ok(())
+        });
+    }
+
+    /// Lets scripts control a timeline animation of a registered layer.
+    pub fn register_animation(&mut self, layer: &str, animation: &ScriptAnimation) {
+        let info = serde_json::json!({
+            "key": animation.key,
+            "name": animation.name,
+            "fps": animation.fps,
+            "length": animation.length,
+            "mode": animation.mode,
+            "playing": animation.playing,
+        });
+        self.call_global("__weRegisterAnimation", &[JsonValue::from(layer), info]);
+    }
+
+    /// Lets scripts control a registered layer that is a sound.
+    pub fn register_sound(&mut self, layer: &str, single: bool, start_silent: bool, volume: f32) {
+        let info = serde_json::json!({
+            "single": single,
+            "startSilent": start_silent,
+            "volume": volume,
+            "playing": !single && !start_silent,
+        });
+        self.call_global("__weRegisterSound", &[JsonValue::from(layer), info]);
+    }
+
+    /// Tells scripts which sound layers are playing, for `isPlaying()`.
+    pub fn set_playing_sounds(&mut self, layers: &[&str]) {
+        self.call_global("__weSetPlayingSounds", &[JsonValue::from(layers.to_vec())]);
+    }
+
+    /// Calls one of the preamble's functions with JSON arguments.
+    fn call_global(&mut self, name: &str, args: &[JsonValue]) {
+        let args: Vec<String> = args.iter().map(JsonValue::to_string).collect();
+        let _ = self.with_timeout(|ctx| {
+            ctx.eval::<(), _>(format!("globalThis.{name}({});", args.join(",")))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))
         });
     }
 
@@ -473,14 +563,33 @@ impl SceneScriptEngine {
                 }
             }
         }
-        if let Some(arr) = val.get("soundTriggers").and_then(JsonValue::as_array) {
-            for s in arr {
-                if let Some(name) = s.as_str()
-                    && !name.is_empty()
-                {
-                    ops.sound_triggers.push(name.to_string());
-                }
+        for item in val
+            .get("soundCommands")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let action = match item.get("action").and_then(JsonValue::as_str) {
+                Some("play") => SoundAction::Play,
+                Some("pause") => SoundAction::Pause,
+                Some("stop") => SoundAction::Stop,
+                Some("volume") => SoundAction::Volume(
+                    item.get("value").and_then(JsonValue::as_f64).unwrap_or(1.0) as f32,
+                ),
+                _ => continue,
+            };
+            if let Some(layer) = item.get("layer").and_then(JsonValue::as_str) {
+                ops.sounds.push(SoundCommand {
+                    layer: layer.to_string(),
+                    action,
+                });
             }
+        }
+        if let Some(arr) = val.get("animations").and_then(JsonValue::as_array) {
+            ops.animations.extend(
+                arr.iter()
+                    .filter_map(|state| ScriptAnimationState::deserialize(state).ok()),
+            );
         }
         if let Some(arr) = val.get("shortcuts").and_then(JsonValue::as_array) {
             ops.shortcuts
@@ -491,7 +600,13 @@ impl SceneScriptEngine {
 
     /// Dispatches live Windows SMTC media metadata and playback state to all scripts
     /// exporting `mediaPropertiesChanged` / `mediaPlaybackChanged`.
-    pub fn dispatch_media(&mut self, snap: &MediaMetadataSnapshot) {
+    ///
+    /// `thumbnail` is only given when the album art changed.
+    pub fn dispatch_media(
+        &mut self,
+        snap: &MediaMetadataSnapshot,
+        thumbnail: Option<&MediaThumbnailInfo>,
+    ) {
         if !self.uses_media {
             return;
         }
@@ -505,6 +620,7 @@ impl SceneScriptEngine {
             "contentType": "music",
         })
         .to_string();
+        let thumbnail_json = serde_json::to_string(&thumbnail).unwrap_or_else(|_| "null".into());
         let state_u32 = snap.state.as_we_u32();
         let pos_sec = snap.position_sec;
         let dur_sec = snap.duration_sec;
@@ -516,8 +632,11 @@ impl SceneScriptEngine {
             let props_obj: JsValue = ctx
                 .eval(format!("({props_json})"))
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
+            let thumbnail_obj: JsValue = ctx
+                .eval(format!("({thumbnail_json})"))
+                .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
             dispatch
-                .call::<_, ()>((props_obj, state_u32, pos_sec, dur_sec))
+                .call::<_, ()>((props_obj, state_u32, pos_sec, dur_sec, thumbnail_obj))
                 .map_err(|e| ScriptError::RuntimeInit(e.to_string()))?;
             Ok(())
         });
@@ -568,8 +687,17 @@ impl SceneScriptEngine {
                         message: format_js_error(&ctx, e),
                     })?;
 
+            let this_object: JsValue = ctx
+                .globals()
+                .get::<_, Function>("__weThisObject")
+                .and_then(|f| f.call((this_layer.clone(), label)))
+                .map_err(|e| ScriptError::Compile {
+                    label: label.to_string(),
+                    message: format!("thisObject init: {}", format_js_error(&ctx, e)),
+                })?;
+
             let record: JsValue = factory
-                .call((this_layer.clone(), this_scene, this_layer, overrides_val))
+                .call((this_layer, this_scene, this_object, overrides_val))
                 .map_err(|e| ScriptError::Compile {
                     label: label.to_string(),
                     message: format!("instantiate: {}", format_js_error(&ctx, e)),
@@ -979,6 +1107,143 @@ pub const fn crate_name() -> &'static str {
 mod tests {
     use super::*;
 
+    fn engine_with_layer(name: &str) -> (SceneScriptEngine, ScriptLayerInfo) {
+        let mut engine = SceneScriptEngine::new((1920, 1080), &BTreeMap::new()).expect("engine");
+        let info = ScriptLayerInfo {
+            name: name.into(),
+            ..ScriptLayerInfo::default()
+        };
+        engine.register_layer_snapshot(&info);
+        (engine, info)
+    }
+
+    #[test]
+    fn scripts_start_the_animation_of_their_property_when_the_cover_changes() {
+        let (mut engine, info) = engine_with_layer("Cover");
+        for (key, name) in [("Cover.origin", "Move"), ("Cover.alpha", "Fade")] {
+            engine.register_animation(
+                "Cover",
+                &ScriptAnimation {
+                    key: key.into(),
+                    name: name.into(),
+                    fps: 10.0,
+                    length: 20.0,
+                    mode: "single",
+                    playing: false,
+                },
+            );
+        }
+        engine
+            .compile_property(
+                "Cover.alpha",
+                r"
+                export function mediaThumbnailChanged(event) {
+                    if (event.hasThumbnail) {
+                        thisObject.getAnimation().play();
+                        thisLayer.getAnimation('Move').setFrame(event.primaryColor.x * 10);
+                    }
+                }",
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Float(1.0),
+                &info,
+            )
+            .expect("compile");
+        assert!(engine.take_scene_ops().animations.is_empty());
+
+        let media = MediaMetadataSnapshot::default();
+        engine.dispatch_media(&media, None);
+        assert!(engine.take_scene_ops().animations.is_empty());
+        let cover = MediaThumbnailInfo {
+            has_thumbnail: true,
+            primary_color: [0.5, 0.0, 0.0],
+            ..MediaThumbnailInfo::default()
+        };
+        engine.dispatch_media(&media, Some(&cover));
+        let state = |key: &str, frame, playing| ScriptAnimationState {
+            key: key.into(),
+            frame,
+            rate: 1.0,
+            playing,
+        };
+        assert_eq!(
+            engine.take_scene_ops().animations,
+            [
+                state("Cover.origin", 5.0, false),
+                state("Cover.alpha", 0.0, true)
+            ]
+        );
+
+        // While it plays, another cover does not restart it. Once it ends, it starts over.
+        let silence = AudioSpectrumSnapshot::default();
+        engine.begin_frame(1.0, 1.0, &silence, [0.0; 3]);
+        engine.dispatch_media(&media, Some(&cover));
+        assert_eq!(engine.take_scene_ops().animations.len(), 1);
+        engine.begin_frame(1.5, 2.5, &silence, [0.0; 3]);
+        engine.dispatch_media(&media, Some(&cover));
+        assert_eq!(
+            engine.take_scene_ops().animations[1],
+            state("Cover.alpha", 0.0, true)
+        );
+    }
+
+    #[test]
+    fn scripts_control_sound_layers() {
+        let (mut engine, info) = engine_with_layer("Radio");
+        for (name, single) in [("Song", false), ("Click", true)] {
+            engine.register_layer_snapshot(&ScriptLayerInfo {
+                name: name.into(),
+                ..ScriptLayerInfo::default()
+            });
+            engine.register_sound(name, single, single, 0.5);
+        }
+        engine
+            .compile_property(
+                "Radio.visible",
+                r"
+                const song = thisScene.getLayer('Song');
+                const click = thisScene.getLayer('Click');
+                export function cursorClick() {
+                    click.play();
+                    if (song.isPlaying()) song.stop(); else song.play();
+                    song.volume *= 0.5;
+                    if (click.isPlaying()) click.visible = false;
+                }",
+                None,
+                &BTreeMap::new(),
+                &ScriptValue::Bool(true),
+                &info,
+            )
+            .expect("compile");
+        let click = |engine: &mut SceneScriptEngine| {
+            engine.dispatch_cursor_down([0.0; 3], &CursorHits::Unknown);
+            engine.dispatch_cursor_up([0.0; 3], &CursorHits::Unknown);
+            engine.take_scene_ops().sounds
+        };
+        let command = |layer: &str, action| SoundCommand {
+            layer: layer.into(),
+            action,
+        };
+        assert_eq!(
+            click(&mut engine),
+            [
+                command("Click", SoundAction::Play),
+                command("Song", SoundAction::Stop),
+                command("Song", SoundAction::Volume(0.25)),
+            ]
+        );
+        engine.set_playing_sounds(&["Click"]);
+        assert_eq!(
+            click(&mut engine),
+            [
+                command("Click", SoundAction::Play),
+                command("Song", SoundAction::Play),
+                command("Song", SoundAction::Volume(0.125)),
+                command("Click", SoundAction::Stop),
+            ]
+        );
+    }
+
     #[test]
     fn clock_scenescript_formats_local_time_and_respects_user_property_override() {
         let script = r#"
@@ -1311,14 +1576,17 @@ export function update(v) {
         assert!(engine.uses_media());
         assert_eq!(engine.update_string(h_artist, "Artist Name"), "");
 
-        engine.dispatch_media(&MediaMetadataSnapshot {
-            title: "Suburbs".into(),
-            artist: "ChillLofi".into(),
-            state: MediaPlaybackState::Playing,
-            position_sec: 12.5,
-            duration_sec: 180.0,
-            ..Default::default()
-        });
+        engine.dispatch_media(
+            &MediaMetadataSnapshot {
+                title: "Suburbs".into(),
+                artist: "ChillLofi".into(),
+                state: MediaPlaybackState::Playing,
+                position_sec: 12.5,
+                duration_sec: 180.0,
+                ..Default::default()
+            },
+            None,
+        );
         assert_eq!(engine.update_string(h_artist, ""), "ChillLofi");
         assert!((engine.update_f32(h_sib, 1.0) - 0.42).abs() < 1e-4);
     }
@@ -1356,14 +1624,17 @@ export function update() {
             )
             .expect("compile timeline listener");
         assert!(engine.uses_media());
-        engine.dispatch_media(&MediaMetadataSnapshot {
-            title: "Song".into(),
-            artist: "Band".into(),
-            state: MediaPlaybackState::Playing,
-            position_sec: 42.0,
-            duration_sec: 210.0,
-            ..Default::default()
-        });
+        engine.dispatch_media(
+            &MediaMetadataSnapshot {
+                title: "Song".into(),
+                artist: "Band".into(),
+                state: MediaPlaybackState::Playing,
+                position_sec: 42.0,
+                duration_sec: 210.0,
+                ..Default::default()
+            },
+            None,
+        );
         assert_eq!(engine.update_string(h, ""), "42/210");
     }
 

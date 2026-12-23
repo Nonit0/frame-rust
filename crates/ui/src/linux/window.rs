@@ -280,20 +280,50 @@ fn run_dialog(
     chosen
 }
 
+fn file_filter(
+    language: &str,
+    (key, fallback, patterns): &(&str, &str, &[&str]),
+) -> gtk::FileFilter {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some(tr_or(language, key, fallback)));
+    for pattern in *patterns {
+        filter.add_pattern(pattern);
+        filter.add_pattern(&pattern.to_ascii_uppercase());
+    }
+    filter
+}
+
+/// Asks for a picture or a video, starting at the pictures folder.
+#[must_use]
+pub fn pick_media_dialog(owner: Option<gtk::Window>, language: &str) -> Option<PathBuf> {
+    let media: [(&str, &str, &[&str]); 2] = [
+        (
+            "dialog.filter.media",
+            "Images and videos",
+            &[
+                "*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif", "*.mp4", "*.webm",
+            ],
+        ),
+        ("dialog.filter.anyFile", "All files", &["*"]),
+    ];
+    run_dialog(
+        owner,
+        tr_or(language, "dialog.chooseMedia", "Choose an image or video"),
+        gtk::FileChooserAction::Open,
+        media
+            .iter()
+            .map(|spec| file_filter(language, spec))
+            .collect(),
+        gtk::glib::user_special_dir(gtk::glib::UserDirectory::Pictures).as_deref(),
+    )
+}
+
 /// Asks for a wallpaper file.
 #[must_use]
 pub fn pick_wallpaper_file_dialog(owner: Option<gtk::Window>, language: &str) -> Option<PathBuf> {
     let filters = FILTERS
         .iter()
-        .map(|(key, fallback, patterns)| {
-            let filter = gtk::FileFilter::new();
-            filter.set_name(Some(tr_or(language, key, fallback)));
-            for pattern in *patterns {
-                filter.add_pattern(pattern);
-                filter.add_pattern(&pattern.to_ascii_uppercase());
-            }
-            filter
-        })
+        .map(|spec| file_filter(language, spec))
         .collect();
     run_dialog(
         owner,

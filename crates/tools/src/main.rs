@@ -712,6 +712,16 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Follows any player, with the cover it keeps on this computer.
+#[cfg(any(windows, target_os = "linux"))]
+fn start_media_monitor() -> frame_audio::SmtcMediaMonitor {
+    frame_audio::SmtcMediaMonitor::start_with_options(
+        frame_audio::MediaSourceFilter::All,
+        true,
+        false,
+    )
+}
+
 /// Starts the "mute when another app plays audio" monitor, exempting apps the user gave a
 /// `Keep Running` rule.
 #[cfg(any(windows, target_os = "linux"))]

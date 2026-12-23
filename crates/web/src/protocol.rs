@@ -26,13 +26,69 @@ pub fn build_entry_url(relative_entry: &str) -> String {
     }
 }
 
+/// First path segment of the addresses of files the user chose.
+const USER_FILE_SEGMENT: &str = "__user_file__";
+
+/// Address that stands for `file:///` in the page.
+#[must_use]
+pub fn user_file_root_url() -> String {
+    build_entry_url(&format!("{USER_FILE_SEGMENT}/"))
+}
+
+/// The value a page gets for a file or folder the user chose. Like in Wallpaper Engine, the page
+/// puts `file:///` before it to load it.
+#[must_use]
+pub fn user_file_value(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::with_capacity(path.len());
+    for byte in path.trim_start_matches('/').bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Finds the file behind a [`user_file_value`], if it is one of `allowed` or inside one of them.
+fn resolve_user_file(allowed: &[PathBuf], encoded: &str) -> Option<PathBuf> {
+    let once = percent_decode(encoded);
+    // Some pages encode the value again.
+    [percent_decode(&once), once]
+        .into_iter()
+        .map(|path| {
+            if cfg!(windows) {
+                PathBuf::from(path)
+            } else {
+                Path::new("/").join(path)
+            }
+        })
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .find(|path| path.is_file() && allowed.iter().any(|root| path.starts_with(root)))
+}
+
 /// Resolves an incoming HTTP request path safely under `root_dir` and returns an HTTP response.
+///
+/// `user_files` are the canonical paths of the files and folders the user chose for this wallpaper.
+/// Nothing else outside `root_dir` is served.
 #[must_use]
 pub fn serve_local_asset(
     root_dir: &Path,
+    user_files: &[PathBuf],
     request: &Request<Vec<u8>>,
 ) -> Response<Cow<'static, [u8]>> {
     let raw_path = request.uri().path();
+    if let Some(encoded) = raw_path
+        .trim_start_matches('/')
+        .strip_prefix(USER_FILE_SEGMENT)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        return match resolve_user_file(user_files, encoded) {
+            Some(path) => file_response(&path),
+            None => text_response(StatusCode::FORBIDDEN, "The user did not choose this file"),
+        };
+    }
     let decoded = percent_decode(raw_path);
     let trimmed = decoded.trim_start_matches('/');
     let rel = if trimmed.is_empty() {
@@ -44,10 +100,13 @@ pub fn serve_local_asset(
     let Some(safe_path) = resolve_safe_path(root_dir, rel) else {
         return text_response(StatusCode::FORBIDDEN, "Forbidden path");
     };
+    file_response(&safe_path)
+}
 
-    match fs::read(&safe_path) {
+fn file_response(path: &Path) -> Response<Cow<'static, [u8]>> {
+    match fs::read(path) {
         Ok(bytes) => {
-            let mime = guess_mime_type(&safe_path);
+            let mime = guess_mime_type(path);
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime)
@@ -144,6 +203,13 @@ pub fn guess_mime_type(path: &Path) -> &'static str {
         Some("wav") => "audio/wav",
         Some("mp4") => "video/mp4",
         Some("webm") => "video/webm",
+        Some("ogv") => "video/ogg",
+        Some("mov") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
+        Some("avif") => "image/avif",
+        Some("bmp") => "image/bmp",
+        Some("m4a") => "audio/mp4",
+        Some("flac") => "audio/flac",
         Some("wasm") => "application/wasm",
         Some("glsl" | "vert" | "frag" | "txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
@@ -171,6 +237,35 @@ mod tests {
                 "frame://localhost/sub/index.html"
             }
         );
+    }
+
+    #[test]
+    fn serves_only_the_files_the_user_chose() {
+        let dir = std::env::temp_dir().join(format!("frame-user-files-{}", std::process::id()));
+        let folder = dir.join("mis fotos");
+        fs::create_dir_all(&folder).expect("dir");
+        let photo = folder.join("año 100%.png");
+        let secret = dir.join("secret.txt");
+        fs::write(&photo, "photo").expect("write");
+        fs::write(&secret, "secret").expect("write");
+        let allowed = [fs::canonicalize(&folder).expect("canonical")];
+        let status = |encoded: &str| {
+            let request = Request::builder()
+                .uri(format!("frame://localhost/{USER_FILE_SEGMENT}/{encoded}"))
+                .body(Vec::new())
+                .expect("request");
+            serve_local_asset(&dir, &allowed, &request).status()
+        };
+        let value = user_file_value(&photo);
+        assert!(value.ends_with("mis%20fotos/a%C3%B1o%20100%25.png"));
+        assert!(!value.starts_with('/'));
+        assert_eq!(status(&value), StatusCode::OK);
+        assert_eq!(status(&value.replace('%', "%25")), StatusCode::OK);
+        assert_eq!(status(&user_file_value(&secret)), StatusCode::FORBIDDEN);
+        let around = format!("{}/../secret.txt", user_file_value(&folder));
+        assert_eq!(status(&around), StatusCode::FORBIDDEN);
+        assert_eq!(status(&user_file_value(&folder)), StatusCode::FORBIDDEN);
+        fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]

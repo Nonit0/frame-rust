@@ -301,6 +301,9 @@ pub struct ProjectGeneral {
     /// User-customizable properties keyed by identifier.
     #[serde(default, deserialize_with = "crate::flex::hashmap_lenient")]
     pub properties: HashMap<String, ProjectProperty>,
+    /// Texts of the property labels, by locale (`en-us`) and key.
+    #[serde(default, deserialize_with = "crate::flex::hashmap_lenient")]
+    pub localization: HashMap<String, HashMap<String, Value>>,
 }
 
 /// One user property definition inside `project.json`.
@@ -325,6 +328,16 @@ pub struct ProjectProperty {
     /// Optional visibility condition expression.
     #[serde(default, deserialize_with = "crate::flex::opt_string")]
     pub condition: Option<String>,
+    /// Files a `file` property takes: `image` or `video`.
+    #[serde(
+        rename = "fileType",
+        default,
+        deserialize_with = "crate::flex::opt_string"
+    )]
+    pub file_type: Option<String>,
+    /// How a page gets the files of a `directory`: `ondemand`, one at a time, or `fetchall`.
+    #[serde(default, deserialize_with = "crate::flex::opt_string")]
+    pub mode: Option<String>,
     /// Optional numeric minimum (for `slider`).
     #[serde(default, deserialize_with = "crate::flex::opt_f64")]
     pub min: Option<f64>,

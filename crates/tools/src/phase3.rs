@@ -1,17 +1,19 @@
 //! Phase 3 CLI subcommands: `run-web` (multi-monitor WebView2 wallpaper host)
 //! and `test-web-shim` (live WebView2 + WE JS API verification on synthetic 24H2 host).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(windows)]
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use frame_audio::{
     MediaMetadataSnapshot, MediaPlaybackState as AudioMediaPlaybackState, OtherAudioMonitor,
-    SmtcMediaMonitor, WasapiLoopbackCapture,
+    WasapiLoopbackCapture,
 };
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
@@ -21,8 +23,8 @@ use frame_scene::WallpaperType;
 #[cfg(windows)]
 use frame_web::WebIpcMessage;
 use frame_web::{
-    MediaPlaybackState, MediaPropertiesEvent, MediaTimelineEvent, WebWallpaperConfig,
-    WebWallpaperView, resolve_web_wallpaper_input,
+    MediaPlaybackState, MediaPropertiesEvent, MediaThumbnailEvent, MediaTimelineEvent,
+    WebWallpaperConfig, WebWallpaperView, resolve_web_wallpaper_input,
 };
 
 use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, parse_u64_flag};
@@ -84,6 +86,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
 
     // Apply any Workshop preset overrides and saved per-wallpaper user property overrides.
     let preset_dir = parse_str_flag(flag_args, "--preset-dir").map(std::path::PathBuf::from);
+    let mut user_files: BTreeMap<String, PathBuf> = BTreeMap::new();
     if let Some(ref mut proj) = project {
         if let Some(ref pdir) = preset_dir
             && let Ok(pproj) = frame_scene::WallpaperProject::load_from_dir(pdir)
@@ -94,18 +97,27 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        let overrides = saved_settings.property_overrides_for_path(&root_dir);
-        for (k, v) in overrides {
-            if let Some(prop) = proj.general.properties.get_mut(&k) {
-                prop.value = v;
-            }
-        }
+        let mut overrides = saved_settings.property_overrides_for_path(&root_dir);
         if let Some(ref pdir) = preset_dir {
-            for (k, v) in saved_settings.property_overrides_for_path(pdir) {
-                if let Some(prop) = proj.general.properties.get_mut(&k) {
-                    prop.value = v;
+            overrides.extend(saved_settings.property_overrides_for_path(pdir));
+        }
+        for (k, v) in overrides {
+            let Some(prop) = proj.general.properties.get_mut(&k) else {
+                continue;
+            };
+            let is_path = matches!(
+                prop.property_type.trim().to_ascii_lowercase().as_str(),
+                "file" | "directory"
+            );
+            let path = v.as_str().map(Path::new).filter(|path| path.is_absolute());
+            prop.value = match path.filter(|_| is_path) {
+                Some(path) => {
+                    let value = frame_web::user_file_value(path);
+                    user_files.insert(k, path.to_path_buf());
+                    value.into()
                 }
-            }
+                None => v,
+            };
         }
     }
 
@@ -142,6 +154,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
             target_fps,
             language: "en-us".to_string(),
             project: project.clone(),
+            user_files: user_files.clone(),
             devtools,
             muted,
             render_scale_percent,
@@ -199,6 +212,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         &root_dir,
         &entry_file,
         project.as_ref(),
+        &user_files,
         target_fps,
         devtools,
         muted,
@@ -363,6 +377,7 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
             target_fps: 30,
             language: "en-us".to_string(),
             project,
+            user_files: BTreeMap::new(),
             devtools: false,
             muted: true,
             render_scale_percent: 100,
@@ -417,7 +432,59 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
     Ok(())
 }
 
-fn push_full_media_snapshot(view: &WebWallpaperView, snap: &MediaMetadataSnapshot) {
+/// Media cover for web pages, kept until it changes.
+#[derive(Default)]
+struct MediaCover {
+    revision: Option<u64>,
+    event: MediaThumbnailEvent,
+}
+
+impl MediaCover {
+    /// Largest cover sent to a page, which gets it as text.
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    fn event(&mut self, snap: &MediaMetadataSnapshot) -> &MediaThumbnailEvent {
+        if self.revision != Some(snap.thumbnail_rev) {
+            self.revision = Some(snap.thumbnail_rev);
+            self.event = snap
+                .thumbnail_bytes
+                .as_deref()
+                .filter(|bytes| bytes.len() <= Self::MAX_BYTES)
+                .and_then(Self::read)
+                .unwrap_or_default();
+        }
+        &self.event
+    }
+
+    fn read(bytes: &[u8]) -> Option<MediaThumbnailEvent> {
+        let info = frame_render::media_cover_info(bytes)?;
+        let mime = if bytes.starts_with(b"\x89PNG") {
+            "image/png"
+        } else if bytes.starts_with(b"RIFF") {
+            "image/webp"
+        } else {
+            "image/jpeg"
+        };
+        let hex = |color: [f32; 3]| {
+            let [r, g, b] = color.map(|c| (c * 255.0).round() as u8);
+            format!("#{r:02x}{g:02x}{b:02x}")
+        };
+        Some(MediaThumbnailEvent {
+            thumbnail: format!("data:{mime};base64,{}", BASE64.encode(bytes)),
+            primary_color: hex(info.primary_color),
+            secondary_color: hex(info.secondary_color),
+            tertiary_color: hex(info.tertiary_color),
+            text_color: hex(info.text_color),
+            high_contrast_color: hex(info.high_contrast_color),
+        })
+    }
+}
+
+fn push_full_media_snapshot(
+    view: &WebWallpaperView,
+    snap: &MediaMetadataSnapshot,
+    cover: &MediaThumbnailEvent,
+) {
     let web_state = match snap.state {
         AudioMediaPlaybackState::Stopped => MediaPlaybackState::Stopped,
         AudioMediaPlaybackState::Playing => MediaPlaybackState::Playing,
@@ -434,6 +501,7 @@ fn push_full_media_snapshot(view: &WebWallpaperView, snap: &MediaMetadataSnapsho
     };
     let _ = view.push_media_status(true);
     let _ = view.push_media_playback(web_state);
+    let _ = view.push_media_thumbnail(cover);
     let _ = view.push_media_properties(&props_ev);
     let _ = view.push_media_timeline(MediaTimelineEvent {
         position: snap.position_sec,
@@ -448,6 +516,7 @@ fn run_web_event_loop(
     root_dir: &Path,
     entry_file: &str,
     project: Option<&frame_scene::WallpaperProject>,
+    user_files: &BTreeMap<String, PathBuf>,
     target_fps: u32,
     devtools: bool,
     muted: bool,
@@ -469,9 +538,10 @@ fn run_web_event_loop(
     let audio_enabled = project.is_none_or(|p| p.general.supportsaudioprocessing);
     let mut audio_capture = audio_enabled.then(WasapiLoopbackCapture::start);
     let media_enabled = project.is_none_or(|p| p.general.supportsmultimedia);
-    let mut smtc_monitor = media_enabled.then(SmtcMediaMonitor::start);
+    let mut smtc_monitor = media_enabled.then(crate::start_media_monitor);
     let mut other_audio_mon = watch_other_audio.then(crate::start_other_audio_monitor);
     let mut media_rev = 0u64;
+    let mut media_cover = MediaCover::default();
     let mut timeline_rev = 0u64;
     let mut sent_silent_audio = true;
     let mut last_cursor_sent: Option<(String, i32, i32, u8)> = None;
@@ -533,6 +603,7 @@ fn run_web_event_loop(
                             target_fps,
                             language: "en-us".to_string(),
                             project: project.cloned(),
+                            user_files: user_files.clone(),
                             devtools,
                             muted,
                             render_scale_percent,
@@ -577,7 +648,7 @@ fn run_web_event_loop(
                 sent_silent_audio = false;
             }
             if smtc_monitor.is_none() && views.values().any(WebWallpaperView::wants_media) {
-                smtc_monitor = Some(SmtcMediaMonitor::start());
+                smtc_monitor = Some(crate::start_media_monitor());
                 media_rev = 0;
                 timeline_rev = 0;
             }
@@ -727,7 +798,7 @@ fn run_web_event_loop(
                 for view in views.values_mut() {
                     if !view.is_paused() {
                         let _ = view.take_media_resync_needed();
-                        push_full_media_snapshot(view, &snap);
+                        push_full_media_snapshot(view, &snap, media_cover.event(&snap));
                     }
                 }
                 let _ = smtc.timeline_if_changed(&mut timeline_rev);
@@ -736,7 +807,7 @@ fn run_web_event_loop(
                 for view in views.values_mut() {
                     if !view.is_paused() && view.take_media_resync_needed() {
                         let snap = resync_snap.get_or_insert_with(|| smtc.latest());
-                        push_full_media_snapshot(view, snap);
+                        push_full_media_snapshot(view, snap, media_cover.event(snap));
                     }
                 }
                 if let Some((position, duration)) = smtc.timeline_if_changed(&mut timeline_rev) {

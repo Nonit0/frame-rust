@@ -523,6 +523,13 @@ pub fn pick_file_dialog(owner: Option<HWND>, title: &str) -> Option<PathBuf> {
     pick_path_dialog(owner, title, FOS_FILEMUSTEXIST)
 }
 
+/// Asks for a picture or a video.
+#[must_use]
+pub fn pick_media_dialog(owner: Option<HWND>, language: &str) -> Option<PathBuf> {
+    let title = tr_or(language, "dialog.chooseMedia", "Choose an image or video");
+    pick_path_dialog(owner, title, FOS_FILEMUSTEXIST)
+}
+
 fn pick_path_dialog(
     owner: Option<HWND>,
     title: &str,

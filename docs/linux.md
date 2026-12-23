@@ -38,6 +38,11 @@ YouTube wallpapers also need `yt-dlp` and, to join downloaded video and audio,
   what in the wallpaper's properties: a file or program, a folder, a website or a
   command. Wallpapers cannot fill them in, and what they open keeps running when
   frame-rust closes. `.desktop` files need `gio`; the rest opens with `xdg-open`.
+- Some wallpapers let you use your own images, videos or folders. Choose them in the
+  wallpaper's properties. A web wallpaper can read only the files and folders chosen
+  there and its own.
+- If a wallpaper crashes, it starts again up to three times. After that the
+  window shows the error.
 - Ctrl+Alt+P pauses, Ctrl+Alt+M mutes and Ctrl+Alt+N changes the wallpaper.
 
 ### How it works on Wayland
@@ -220,8 +225,8 @@ and live scale changes have not been verified on Hyprland.
 
 ## Limitations
 
-- Windows applications (`.exe`) cannot be used as wallpapers, and the updater for
-  the Windows installer is hidden.
+- Windows applications (`.exe`) cannot be used as wallpapers.
+- New versions are announced, not installed: the button opens the download page.
 - On Wayland one wallpaper cannot span several monitors.
 - Embedded MP4 scene textures are decoded by libmpv on the CPU.
 - Linux text rendering uses scene fonts or common system fallback fonts.
@@ -234,4 +239,4 @@ and live scale changes have not been verified on Hyprland.
 `scripts/package-linux.sh` builds `dist/` from a release build: a `tar.gz` and, with
 [nfpm](https://nfpm.goreleaser.com) installed, `.deb`, `.rpm` and Arch packages. The
 `Linux packages` workflow does it on Ubuntu 22.04, so that the result runs with
-glibc 2.35 or newer, and publishes a release for tags like `linux-v2.5.2-3`.
+glibc 2.35 or newer, and publishes a release for tags like `linux-v2.5.3-1`.

@@ -19,6 +19,7 @@ mod spritesheet;
 pub mod text;
 pub mod texture;
 pub mod timeline;
+mod user_textures;
 #[cfg(windows)]
 mod video_share;
 #[cfg_attr(target_os = "linux", path = "video_tex_linux.rs")]
@@ -48,6 +49,7 @@ pub use scene_renderer::{
 };
 pub use text::TextQuadRenderer;
 pub use texture::GpuTexture;
+pub use user_textures::media_cover_info;
 pub use we_shader::{
     ReflectedSampler, ReflectedUniform, SamplerAnnotation, ShaderTranslateError, TranslatedShader,
     WeShaderStage, extract_sampler_annotations, translate_we_shader, translate_we_shader_pair,

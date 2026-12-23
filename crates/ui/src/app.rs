@@ -36,8 +36,8 @@ use crate::hotkeys::{GlobalHotkeys, HotkeyAction};
 use crate::i18n::{tr_fmt, tr_or};
 use crate::instance::SingleInstanceGuard;
 use crate::ipc::{
-    UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiWallpaperItem, build_library_items,
-    build_monitor_items, is_managed_deletable_path, resolve_existing_dir,
+    PickKind, UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiWallpaperItem,
+    build_library_items, build_monitor_items, is_managed_deletable_path, resolve_existing_dir,
 };
 use crate::protocol::{
     PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME, serve_ui_request,
@@ -52,8 +52,9 @@ use crate::updater::{
     download_msi_with_progress, is_portable_install, launch_detached_msi_upgrade,
 };
 use crate::window::{
-    UiWindow, WindowSyncEvent, pick_file_dialog, pick_folder_dialog, pick_wallpaper_file_dialog,
-    pump_thread_messages, read_windows_accent_palette, wait_for_ui_messages_or_event,
+    UiWindow, WindowSyncEvent, pick_file_dialog, pick_folder_dialog, pick_media_dialog,
+    pick_wallpaper_file_dialog, pump_thread_messages, read_windows_accent_palette,
+    wait_for_ui_messages_or_event,
 };
 use crate::workshop::{
     WorkshopFolderWatcher, WorkshopPageResult, detect_workshop_dir, fetch_workshop_page,
@@ -653,8 +654,9 @@ impl UiApp {
         let watcher = WorkshopFolderWatcher::new(ws_dir);
         let accent = read_windows_accent_palette();
 
-        let auto_check_updates =
-            cfg!(windows) && settings.check_for_updates && config.max_seconds.is_none();
+        let auto_check_updates = crate::updater::IS_SUPPORTED
+            && settings.check_for_updates
+            && config.max_seconds.is_none();
 
         let hotkeys = if settings.global_hotkeys_enabled {
             GlobalHotkeys::register_default().ok()
@@ -1198,6 +1200,7 @@ impl UiApp {
             }
 
             // 7. Poll background wallpaper worker liveness + frame-1 readiness (#86).
+            self.supervisor.restart_crashed(&self.settings);
             if self.supervisor.poll() {
                 self.sync_tray_tooltip();
                 let ready_titles = self.supervisor.take_ready_titles();
@@ -1583,6 +1586,7 @@ impl UiApp {
                 }
                 self.sync_tray_language();
                 let _ = self.settings.save(&self.config_path);
+                self.rescan_library();
                 self.push_state_to_ui(None);
             }
             UiRequest::RefreshLibrary => {
@@ -2294,6 +2298,7 @@ impl UiApp {
             } => {
                 let old_extra = self.settings.extra_library_dirs.clone();
                 let old_assets = self.settings.we_assets_override.clone();
+                let old_language = self.settings.language.clone();
                 let old_sync_desktop = self.settings.sync_windows_wallpaper;
                 let old_sync_lockscreen = self.settings.sync_windows_lockscreen;
 
@@ -2419,6 +2424,7 @@ impl UiApp {
                 let save_res = self.settings.save(&self.config_path);
                 if old_extra != self.settings.extra_library_dirs
                     || old_assets != self.settings.we_assets_override
+                    || old_language != self.settings.language
                 {
                     self.rescan_library();
                 }
@@ -2870,15 +2876,20 @@ impl UiApp {
                     }));
                 }
             }
-            UiRequest::PickShortcutPath { folder } => {
+            UiRequest::PickPropertyPath { kind } => {
                 let owner = self.session.as_ref().map(|s| s.window.dialog_owner());
                 let language = &self.settings.language;
-                let chosen = if folder {
-                    let title = tr_or(language, "dialog.shortcutFolder", "Choose a folder");
-                    pick_folder_dialog(owner, title)
-                } else {
-                    let title = tr_or(language, "dialog.shortcutFile", "Choose a file or program");
-                    pick_file_dialog(owner, title)
+                let chosen = match kind {
+                    PickKind::Folder => {
+                        let title = tr_or(language, "dialog.shortcutFolder", "Choose a folder");
+                        pick_folder_dialog(owner, title)
+                    }
+                    PickKind::Program => {
+                        let title =
+                            tr_or(language, "dialog.shortcutFile", "Choose a file or program");
+                        pick_file_dialog(owner, title)
+                    }
+                    PickKind::Media => pick_media_dialog(owner, language),
                 };
                 if let Some(path) = chosen
                     && let Some(session) = &self.session

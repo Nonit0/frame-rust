@@ -672,5 +672,10 @@
   "shortcut.address": "Web sitesi adresi",
   "shortcut.commandLine": "Komut",
   "shortcut.arguments": "Program parametreleri (isteğe bağlı)",
-  "shortcut.hint": "Bu duvar kağıdının her bölümüne tıkladığınızda neyin açılacağını seçin. Yalnızca güvendiğiniz programları, adresleri ve komutları kullanın."
+  "shortcut.hint": "Bu duvar kağıdının her bölümüne tıkladığınızda neyin açılacağını seçin. Yalnızca güvendiğiniz programları, adresleri ve komutları kullanın.",
+  "prop.ownFile": "Duvar kağıdının kendi dosyası",
+  "prop.clearFile": "Kaldır",
+  "dialog.chooseMedia": "Bir resim veya video seçin",
+  "dialog.filter.media": "Resimler ve videolar",
+  "dialog.filter.anyFile": "Tüm dosyalar"
 }

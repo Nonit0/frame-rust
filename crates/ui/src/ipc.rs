@@ -15,10 +15,23 @@ use serde_json::Value;
 
 use crate::accent::WindowsAccentPalette;
 use crate::catalog::CatalogItem;
+use crate::labels::Labels;
 use crate::sources::{ExternalSourceQuery, ExternalWallpaperItem};
 use crate::supervisor::SupervisorStatus;
 use crate::updater::UpdateCheckResult;
 use crate::workshop::WorkshopQuery;
+
+/// What a file dialog asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PickKind {
+    /// Any file, programs above all.
+    Program,
+    /// A picture or a video.
+    Media,
+    /// A folder.
+    Folder,
+}
 
 /// Incoming JSON message sent from `app.js` via `window.ipc.postMessage(...)`.
 #[derive(Debug, Clone, Deserialize)]
@@ -335,10 +348,10 @@ pub enum UiRequest {
         /// `"weAssets"` or `"extraDir"`.
         target: String,
     },
-    /// Ask for the file or folder of a wallpaper shortcut; the answer goes to `__framePickedPath`.
-    PickShortcutPath {
-        /// Ask for a folder instead of a file.
-        folder: bool,
+    /// Ask for the file or folder of a wallpaper property; the answer goes to `__framePickedPath`.
+    PickPropertyPath {
+        /// What to ask for.
+        kind: PickKind,
     },
     /// Open native Windows File Picker to import an external video, image, web, app, or scene file.
     ImportWallpaperFile,
@@ -619,6 +632,8 @@ pub struct UiPropertyItem {
     pub step: Option<f64>,
     /// Options for `combo` dropdowns.
     pub options: Vec<UiComboOption>,
+    /// Expression over other properties that says when the option applies.
+    pub condition: Option<String>,
 }
 
 /// Option entry inside a `combo` property control.
@@ -844,6 +859,8 @@ pub fn build_library_items(
     let mut items = Vec::with_capacity(scan.entries.len() + settings.imported_wallpapers.len());
     let mut previews = HashMap::new();
     let mut seen_norm: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let we_assets = frame_scene::resolve_we_assets_dir(settings.we_assets_override.as_deref());
+    let labels = Labels::load(&settings.language, we_assets.as_deref());
 
     for entry in &scan.entries {
         if settings.is_hidden(&entry.dir) {
@@ -871,6 +888,7 @@ pub fn build_library_items(
             preview_thumb_url,
             preview_is_animated,
             settings,
+            &labels,
         );
         seen_norm.insert(item.norm_key.clone());
         items.push(item);
@@ -886,7 +904,9 @@ pub fn build_library_items(
         }
         seen_norm.insert(norm_key.clone());
         let key = stable_wallpaper_key(&norm_key);
-        if let Some(item) = imported_path_to_ui(&key, imp, &norm_key, &mut previews, settings) {
+        if let Some(item) =
+            imported_path_to_ui(&key, imp, &norm_key, &mut previews, settings, &labels)
+        {
             items.push(item);
         }
     }
@@ -945,6 +965,7 @@ fn imported_path_to_ui(
     norm_key: &str,
     previews: &mut HashMap<String, PathBuf>,
     settings: &AppSettings,
+    labels: &Labels,
 ) -> Option<UiWallpaperItem> {
     if path.is_dir() {
         let project = frame_scene::WallpaperProject::load_from_dir(path).ok();
@@ -1026,7 +1047,9 @@ fn imported_path_to_ui(
                 p.general
                     .properties
                     .iter()
-                    .filter_map(|(k, pr)| property_to_ui(k, pr))
+                    .map(|(k, pr)| {
+                        property_to_ui(k, pr, |text| labels.name(text, &p.general.localization))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1173,13 +1196,15 @@ fn wallpaper_entry_to_ui(
     preview_thumb_url: Option<String>,
     preview_is_animated: bool,
     settings: &AppSettings,
+    labels: &Labels,
 ) -> UiWallpaperItem {
+    let own_texts = &entry.project.general.localization;
     let mut properties: Vec<UiPropertyItem> = entry
         .project
         .general
         .properties
         .iter()
-        .filter_map(|(prop_key, prop)| property_to_ui(prop_key, prop))
+        .map(|(prop_key, prop)| property_to_ui(prop_key, prop, |text| labels.name(text, own_texts)))
         .collect();
     properties.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.key.cmp(&b.key)));
 
@@ -1284,17 +1309,23 @@ fn is_standalone_workshop_copy(canon_target: &Path) -> bool {
     !steam_markers.iter().any(|marker| marker.exists())
 }
 
-fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
+fn property_to_ui(
+    key: &str,
+    prop: &ProjectProperty,
+    name: impl Fn(&str) -> String,
+) -> UiPropertyItem {
     let raw_type = if prop.property_type.trim().is_empty() {
         "text".to_string()
     } else {
         prop.property_type.trim().to_ascii_lowercase()
     };
-    // Skip internal file/directory/scenetexture properties not directly editable via inline widgets.
-    if matches!(raw_type.as_str(), "file" | "directory" | "scenetexture") {
-        return None;
-    }
-    let stripped = strip_html_tags(&prop.text);
+    // Titles of sections, like `text`.
+    let raw_type = if raw_type == "group" {
+        "text".to_string()
+    } else {
+        raw_type
+    };
+    let stripped = name(&prop.text);
     let label = if stripped.is_empty() {
         key.to_string()
     } else {
@@ -1318,7 +1349,7 @@ fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
         .options
         .iter()
         .map(|ComboOption { label, value }| UiComboOption {
-            label: strip_html_tags(label),
+            label: name(label),
             value: value.clone(),
         })
         .collect();
@@ -1345,10 +1376,18 @@ fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
         },
         // Only the user decides what a shortcut opens, never the wallpaper.
         _ if frame_scene::is_user_shortcut(&raw_type) => Value::String(String::new()),
+        // A path of the author's computer means nothing here.
+        "file" | "directory" | "scenetexture" => Value::String(
+            prop.value
+                .as_str()
+                .filter(|path| !is_absolute_on_any_system(path))
+                .unwrap_or_default()
+                .to_string(),
+        ),
         _ => prop.value.clone(),
     };
 
-    Some(UiPropertyItem {
+    UiPropertyItem {
         key: key.to_string(),
         label,
         prop_type: raw_type,
@@ -1358,7 +1397,16 @@ fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
         max: prop.max,
         step,
         options,
-    })
+        condition: prop
+            .condition
+            .clone()
+            .filter(|condition| !condition.trim().is_empty()),
+    }
+}
+
+fn is_absolute_on_any_system(path: &str) -> bool {
+    let path = path.trim();
+    path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':')
 }
 
 /// Converts enumerated [`MonitorInfo`] structs into UI DTOs with saved assignments.

@@ -1116,6 +1116,7 @@ version = "2.5.3"
 dependencies = [
  "frame-audio",
  "rquickjs",
+ "serde",
  "serde_json",
  "tracing",
 ]
@@ -1124,6 +1125,7 @@ dependencies = [
 name = "frame-tools"
 version = "2.5.3"
 dependencies = [
+ "base64",
  "ctrlc",
  "frame-audio",
  "frame-desktop-host",

@@ -21,7 +21,7 @@ pub use media_host::{
 };
 #[cfg(target_os = "linux")]
 pub use native::run_events_for;
-pub use protocol::{WALLPAPER_PROTOCOL_SCHEME, build_entry_url};
+pub use protocol::{WALLPAPER_PROTOCOL_SCHEME, build_entry_url, user_file_value};
 pub use shim::{MediaPlaybackState, MediaPropertiesEvent, MediaThumbnailEvent, MediaTimelineEvent};
 
 /// Returns the crate identifier for smoke testing the workspace layout.

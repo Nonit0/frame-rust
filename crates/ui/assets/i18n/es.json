@@ -238,7 +238,7 @@
   "inspector.playbackSpeed": "Velocidad de reproducción",
   "inspector.playlist": "Lista de reproducción",
   "inspector.properties": "Propiedades",
-  "inspector.reapplyWallpaper": "Volver a aplicar fondo",
+  "inspector.reapplyWallpaper": "Volver a aplicar",
   "inspector.removeFavorite": "Quitar de favoritos",
   "inspector.saturation": "Saturación",
   "inspector.stop": "Detener",
@@ -744,5 +744,10 @@
   "shortcut.address": "Dirección de la web",
   "shortcut.commandLine": "Comando",
   "shortcut.arguments": "Parámetros del programa (opcional)",
-  "shortcut.hint": "Elige qué se abre al hacer clic en cada parte de este fondo. Usa solo programas, direcciones y comandos de confianza."
+  "shortcut.hint": "Elige qué se abre al hacer clic en cada parte de este fondo. Usa solo programas, direcciones y comandos de confianza.",
+  "prop.ownFile": "La del propio fondo",
+  "prop.clearFile": "Quitar",
+  "dialog.chooseMedia": "Elige una imagen o un vídeo",
+  "dialog.filter.media": "Imágenes y vídeos",
+  "dialog.filter.anyFile": "Todos los archivos"
 }

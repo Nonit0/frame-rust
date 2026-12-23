@@ -36,11 +36,11 @@ jobs:
 
       - name: Build and package
         run: |
-          cargo build --release --locked -p frame-ui -p frame-tools
           release=1
           case $GITHUB_REF in
             refs/tags/linux-v*-*) release=${GITHUB_REF##*-} ;;
           esac
+          FRAME_PACKAGE_RELEASE=$release cargo build --release --locked -p frame-ui -p frame-tools
           scripts/package-linux.sh "$release"
 
       - name: Upload packages

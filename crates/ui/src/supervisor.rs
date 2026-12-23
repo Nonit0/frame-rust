@@ -79,6 +79,44 @@ struct RetiringWorker {
     started_at: Instant,
 }
 
+/// Crashes older than this no longer count against restarting a wallpaper.
+const CRASH_MEMORY: Duration = Duration::from_secs(10 * 60);
+/// Wait before each restart after a crash. After the last one the wallpaper stays stopped.
+const RESTART_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+
+/// Crashes of the wallpaper of one monitor.
+#[derive(Default)]
+struct CrashLog {
+    times: Vec<Instant>,
+    restart_at: Option<Instant>,
+}
+
+impl CrashLog {
+    /// Notes a crash and says whether the wallpaper will be started again.
+    fn note(&mut self, now: Instant) -> bool {
+        self.times
+            .retain(|time| now.duration_since(*time) < CRASH_MEMORY);
+        self.restart_at = RESTART_DELAYS
+            .get(self.times.len())
+            .map(|delay| now + *delay);
+        self.times.push(now);
+        self.restart_at.is_some()
+    }
+
+    /// Whether it is time to start the wallpaper again. Only says so once.
+    fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.restart_at.is_some_and(|at| now >= at);
+        if due {
+            self.restart_at = None;
+        }
+        due
+    }
+}
+
 /// Manages one or more isolated background wallpaper worker processes (all-displays or per-monitor).
 pub struct WallpaperSupervisor {
     worker_exe: PathBuf,
@@ -91,6 +129,7 @@ pub struct WallpaperSupervisor {
     paused: bool,
     last_error: Option<String>,
     static_syncer: StaticWallpaperSyncer,
+    crashes: BTreeMap<String, CrashLog>,
 }
 
 impl WallpaperSupervisor {
@@ -115,6 +154,7 @@ impl WallpaperSupervisor {
             paused: false,
             last_error: None,
             static_syncer: StaticWallpaperSyncer::new(),
+            crashes: BTreeMap::new(),
         }
     }
 
@@ -532,7 +572,17 @@ impl WallpaperSupervisor {
                             wallpaper = %slot.wallpaper_path.display(),
                             "wallpaper worker failed: {msg}"
                         );
-                        self.last_error = Some(msg);
+                        // One that never started is not a crash, unless it is starting again.
+                        let restarts = (slot.ready_signaled || self.crashes.contains_key(mon_key))
+                            && self
+                                .crashes
+                                .entry(mon_key.clone())
+                                .or_default()
+                                .note(Instant::now());
+                        if !restarts {
+                            self.crashes.remove(mon_key);
+                            self.last_error = Some(msg);
+                        }
                         if !slot.ready_signaled {
                             failed_before_ready.push(mon_key.clone());
                         }
@@ -580,6 +630,32 @@ impl WallpaperSupervisor {
         }
         self.poll_retiring();
         changed
+    }
+
+    /// Starts again the wallpapers that crashed, after a wait.
+    pub fn restart_crashed(&mut self, settings: &AppSettings) {
+        if self.paused {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .crashes
+            .iter_mut()
+            .filter_map(|(key, log)| log.take_due(now).then(|| key.clone()))
+            .collect();
+        for key in due {
+            let Some(slot) = self.workers.get(&key).filter(|slot| slot.child.is_none()) else {
+                continue;
+            };
+            let (path, title) = (slot.wallpaper_path.clone(), slot.title.clone());
+            tracing::warn!(monitor = %key, wallpaper = %path.display(), "restarting after a crash");
+            if let Err(err) = self.apply_on_monitor(&key, path, Some(title), settings) {
+                tracing::error!(monitor = %key, %err, "failed to restart the wallpaper");
+                self.last_error = Some(err);
+            } else if let Some(slot) = self.workers.get_mut(&key) {
+                slot.announce_ready = false;
+            }
+        }
     }
 
     fn poll_retiring(&mut self) {
@@ -1007,6 +1083,21 @@ mod tests {
             shorten_error_line(&cyrillic),
             format!("{}…", "ы".repeat(78))
         );
+    }
+
+    #[test]
+    fn a_wallpaper_that_keeps_crashing_is_left_stopped() {
+        let start = Instant::now();
+        let mut log = CrashLog::default();
+        assert!(log.note(start));
+        assert!(!log.take_due(start + Duration::from_secs(1)));
+        assert!(log.take_due(start + Duration::from_secs(2)));
+        assert!(!log.take_due(start + Duration::from_secs(3)));
+        assert!(log.note(start + Duration::from_secs(4)));
+        assert!(log.note(start + Duration::from_secs(20)));
+        assert!(!log.note(start + Duration::from_secs(60)));
+        // Long after, it gets another chance.
+        assert!(log.note(start + CRASH_MEMORY * 2));
     }
 
     #[test]

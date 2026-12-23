@@ -812,6 +812,16 @@ pub fn build_preload_shim_js_with_options(
     )
 }
 
+/// Script that lets pages load the files the user chose, and on Linux play the wallpaper's own media.
+#[must_use]
+pub fn build_user_files_js(root_url: &str, user_file_root_url: &str) -> String {
+    format!(
+        "\n;{}({root_url:?}, {user_file_root_url:?}, {});\n",
+        include_str!("user_files.js").trim_end(),
+        cfg!(target_os = "linux")
+    )
+}
+
 /// Coerces stringified `project.json` property defaults (e.g. `"value": "true"` for `type: "bool"`,
 /// `"value": "150"` for `type: "slider"`) into the native JS JSON types expected by Wallpaper Engine
 /// web wallpapers (`=== true`, numeric arithmetic).

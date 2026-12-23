@@ -18,6 +18,7 @@ pub mod i18n;
 #[cfg_attr(target_os = "linux", path = "linux/instance.rs")]
 pub mod instance;
 pub mod ipc;
+mod labels;
 #[cfg_attr(target_os = "linux", path = "linux/process.rs")]
 mod process;
 pub mod protocol;

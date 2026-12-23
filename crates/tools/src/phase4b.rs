@@ -18,7 +18,7 @@ use frame_audio::{
     AudioSpectrumSnapshot, MediaMetadataSnapshot, MediaPlaybackState as AudioMediaPlaybackState,
 };
 #[cfg(any(windows, target_os = "linux"))]
-use frame_audio::{OtherAudioMonitor, SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture};
+use frame_audio::{OtherAudioMonitor, SceneSoundPlayer, WasapiLoopbackCapture};
 #[cfg(any(windows, target_os = "linux"))]
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
@@ -664,7 +664,10 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
         .renderer
         .uses_audio()
         .then(WasapiLoopbackCapture::start);
-    let mut smtc_monitor = bundle.renderer.uses_media().then(SmtcMediaMonitor::start);
+    let mut smtc_monitor = bundle
+        .renderer
+        .uses_media()
+        .then(crate::start_media_monitor);
     let mut media_rev = 0u64;
     let master_vol = (volume_pct as f32 / 100.0).clamp(0.0, 1.0);
     let sound_specs = bundle.renderer.take_sound_specs();
@@ -1095,10 +1098,12 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 }
             }
         }
+        let sound_commands = bundle.renderer.take_sound_commands();
         if let Some(ref mut sp) = sound_player {
-            for sfx_name in bundle.renderer.take_sound_triggers() {
-                sp.trigger_layer(&sfx_name);
+            for command in sound_commands {
+                sp.run(&command);
             }
+            bundle.renderer.set_playing_sounds(&sp.playing_layers());
         }
     }
 

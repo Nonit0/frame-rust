@@ -60,15 +60,16 @@ Differences on Wayland:
 - One wallpaper cannot span several monitors. Each monitor can have its own, or the same one.
 - Apps cannot reserve global shortcuts. Bind `frame-rust --pause`, `--mute` and `--next` to keys in your desktop's settings.
 
-Not available on Linux: Windows applications as wallpapers and automatic updates.
+frame-rust says when there is a new version, but you install it yourself. A switch in Settings turns the check off.
+Windows applications cannot be wallpapers on Linux.
 
 ## Formats
 
 | Format | Support |
 | --- | --- |
-| **Scenes** | Wallpaper Engine `.pkg` and `scene.json`: effects, particles, puppet warp, 3D models, SceneScript, audio reaction, clickable shortcuts to programs and websites. Complex scenes can look different from Wallpaper Engine. |
+| **Scenes** | Wallpaper Engine `.pkg` and `scene.json`: effects, particles, puppet warp, 3D models, SceneScript, audio reaction, your own images and videos, the cover and title of the current song, clickable shortcuts to programs and websites. Complex scenes can look different from Wallpaper Engine. |
 | **Video and images** | MP4, MKV, WebM, MOV, AVI, GIF, PNG, JPG and WebP through `libmpv`, decoded by the GPU where the driver allows it |
-| **Web** | HTML pages with the Wallpaper Engine API, in WebKitGTK. Pages made for Chromium can look different. |
+| **Web** | HTML pages with the Wallpaper Engine API, including files and folders you choose, in WebKitGTK. Pages made for Chromium can look different. |
 | **Live2D** | Cubism 3, 4 and 5 models (`.model3.json`, `.zip`, `.7z`) |
 | **Music** | Cover, title and spectrum of the current player (MPRIS) |
 | **YouTube** | Direct stream or download, through `yt-dlp` |

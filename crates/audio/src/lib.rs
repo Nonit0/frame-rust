@@ -19,7 +19,7 @@ pub use media::SmtcMediaMonitor;
 pub use media::{
     MediaMetadataSnapshot, MediaPlaybackState, MediaSourceFilter, MediaTransportCommand,
 };
-pub use sound::{SceneSoundPlayer, SoundLayerSpec, SoundPlaybackMode};
+pub use sound::{SceneSoundPlayer, SoundAction, SoundCommand, SoundLayerSpec, SoundPlaybackMode};
 #[cfg(not(target_os = "linux"))]
 pub use wasapi::{OtherAudioMonitor, WasapiLoopbackCapture};
 

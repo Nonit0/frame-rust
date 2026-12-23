@@ -1,6 +1,17 @@
 Linux packages of a modified version of [frame-rust](https://github.com/aliumutidiz/frame-rust) by
-[Ali Umut İdiz](https://github.com/aliumutidiz) and contributors, based on their v2.5.2. On Windows, use the
+[Ali Umut İdiz](https://github.com/aliumutidiz) and contributors, based on their v2.5.3 and later fixes. On Windows, use the
 [original release](https://github.com/aliumutidiz/frame-rust/releases/latest).
+
+New in this version:
+
+- Your own images, videos and folders in the wallpapers that ask for them.
+- The cover and title of the current song in scenes that show them.
+- Scripts in scenes can start and stop animations and sounds, and change the volume.
+- Web wallpapers can play local videos.
+- Properties appear only when they apply, with their names in your language.
+- A wallpaper that crashes starts again by itself, up to three times.
+- A notice when there is a new version.
+- Everything in v2.5.3 of the original, including the Spanish interface.
 
 | Distribution | Command |
 | --- | --- |

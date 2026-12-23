@@ -2553,6 +2553,7 @@
   // Apply property edits as soon as a control is committed, like Wallpaper Engine does. Waiting for
   // "Apply Changes" lost them: any state push in between resets the draft.
   function commitProps(wp) {
+    updatePropConditions(wp);
     const overrides = { ...state.draftProps };
     clearTimeout(state.propsCommitTimer);
     state.propsCommitTimer = setTimeout(() => {
@@ -2578,6 +2579,155 @@
   function formatShortcut({ kind, target, args }) {
     if (!kind) return "";
     return `${kind}:${target}${kind === "file" && args ? `|${args}` : ""}`;
+  }
+
+  // Decides whether an option applies from its `condition`: an expression like
+  // `effects.value && mode.value == 2` over the other options. It is written by the wallpaper's
+  // author, so it is read here and never run as code. Throws if it uses anything else.
+  function evalCondition(source, valueOf) {
+    const pattern = /\s*(?:(\d+(?:\.\d+)?|\.\d+)|"([^"]*)"|'([^']*)'|([A-Za-z_$][\w$]*)|(===|!==|==|!=|<=|>=|&&|\|\||[!<>().-]))/y;
+    const tokens = [];
+    const text = source.trim();
+    while (pattern.lastIndex < text.length) {
+      const match = pattern.exec(text);
+      if (!match) throw new Error("unsupported condition");
+      const [, number, double, single, name, op] = match;
+      if (number !== undefined) tokens.push({ value: Number(number) });
+      else if (name !== undefined) tokens.push({ name });
+      else if (op !== undefined) tokens.push({ op });
+      else tokens.push({ value: double !== undefined ? double : single });
+    }
+    let at = 0;
+    const isOp = (op) => tokens[at] && tokens[at].op === op;
+    const take = (op) => (isOp(op) ? Boolean(++at) : false);
+    const expect = (op) => { if (!take(op)) throw new Error(`expected ${op}`); };
+    function primary() {
+      if (take("(")) {
+        const inner = or();
+        expect(")");
+        return inner;
+      }
+      const token = tokens[at++];
+      if (!token || token.op) throw new Error("expected a value");
+      if (token.name === undefined) return token.value;
+      if (token.name === "true" || token.name === "false") return token.name === "true";
+      const value = valueOf(token.name);
+      if (take(".")) {
+        const field = tokens[at++];
+        if (!field || field.name !== "value") throw new Error("unsupported field");
+      }
+      return value;
+    }
+    function unary() {
+      if (take("!")) return !unary();
+      if (take("-")) return -unary();
+      return primary();
+    }
+    const comparisons = {
+      "==": (a, b) => a == b, "===": (a, b) => a === b, "!=": (a, b) => a != b, "!==": (a, b) => a !== b,
+      "<": (a, b) => a < b, ">": (a, b) => a > b, "<=": (a, b) => a <= b, ">=": (a, b) => a >= b,
+    };
+    function comparison() {
+      let left = unary();
+      while (tokens[at] && comparisons[tokens[at].op]) {
+        const compare = comparisons[tokens[at++].op];
+        left = compare(left, unary());
+      }
+      return left;
+    }
+    function and() {
+      let left = comparison();
+      while (take("&&")) { const right = comparison(); left = left && right; }
+      return left;
+    }
+    function or() {
+      let left = and();
+      while (take("||")) { const right = and(); left = left || right; }
+      return left;
+    }
+    const result = or();
+    if (at !== tokens.length) throw new Error("unsupported condition");
+    return Boolean(result);
+  }
+
+  // An option whose condition cannot be read stays visible.
+  function propApplies(wp, prop) {
+    if (!prop.condition) return true;
+    try {
+      return evalCondition(prop.condition, (name) => {
+        const other = wp.properties.find((p) => p.key.toLowerCase() === name.toLowerCase());
+        if (!other) throw new Error("unknown option");
+        const value = Object.prototype.hasOwnProperty.call(state.draftProps, other.key)
+          ? state.draftProps[other.key]
+          : other.defaultValue;
+        // Saved numbers of a list can come as text.
+        return typeof value === "string" && value.trim() !== "" && !Number.isNaN(Number(value))
+          ? Number(value)
+          : value;
+      });
+    } catch {
+      return true;
+    }
+  }
+
+  // Shows only the options that apply with the current values.
+  function updatePropConditions(wp) {
+    const rows = document.getElementById("props-list").querySelectorAll("[data-prop]");
+    let shown = 0;
+    for (const row of rows) {
+      const prop = wp.properties[Number(row.dataset.prop)];
+      row.hidden = !propApplies(wp, prop);
+      if (!row.hidden && prop.propType !== "text") shown += 1;
+    }
+    document.getElementById("props-count").textContent = shown > 0
+      ? t("inspector.itemsCount", "{count} items", { count: shown })
+      : "";
+  }
+
+  // A picture, video or folder that takes the place of the wallpaper's own.
+  function buildPathEditor(wp, prop, currentVal, row) {
+    const folder = prop.propType === "directory";
+    const wrap = document.createElement("div");
+    wrap.className = "prop-path-wrap";
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.className = "win-input";
+    inp.value = currentVal != null ? String(currentVal) : "";
+    inp.placeholder = t("prop.ownFile", "The wallpaper's own");
+    inp.setAttribute("aria-label", prop.label);
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "win-btn btn-sm";
+    reset.textContent = t("prop.clearFile", "Remove");
+    reset.setAttribute("aria-label", `${reset.textContent}: ${prop.label}`);
+    const isSet = () => inp.value.trim() !== String(prop.defaultValue || "");
+    const store = () => {
+      if (isSet()) state.draftProps[prop.key] = inp.value.trim();
+      else delete state.draftProps[prop.key];
+      reset.hidden = !isSet();
+    };
+    inp.addEventListener("input", store);
+    inp.addEventListener("change", () => commitProps(wp));
+    const browse = document.createElement("button");
+    browse.type = "button";
+    browse.className = "win-btn btn-sm";
+    browse.textContent = t("settings.browse", "Browse…");
+    browse.setAttribute("aria-label", `${browse.textContent} ${prop.label}`);
+    browse.addEventListener("click", () => {
+      state.pathPick = { path: wp.path, key: prop.key };
+      post({ cmd: "pickPropertyPath", kind: folder ? "folder" : "media" });
+    });
+    reset.addEventListener("click", () => {
+      inp.value = String(prop.defaultValue || "");
+      store();
+      commitProps(wp);
+      browse.focus();
+    });
+    reset.hidden = !isSet();
+    wrap.appendChild(inp);
+    wrap.appendChild(browse);
+    wrap.appendChild(reset);
+    row.appendChild(wrap);
   }
 
   function buildShortcutEditor(wp, prop, currentVal, row) {
@@ -2649,8 +2799,8 @@
         browse.className = "win-btn btn-sm";
         browse.textContent = t("settings.browse", "Browse…");
         browse.addEventListener("click", () => {
-          state.shortcutPick = { path: wp.path, key: prop.key, kind: shortcut.kind };
-          post({ cmd: "pickShortcutPath", folder });
+          state.pathPick = { path: wp.path, key: prop.key, shortcut: shortcut.kind };
+          post({ cmd: "pickPropertyPath", kind: folder ? "folder" : "program" });
         });
         wrap.appendChild(browse);
       }
@@ -2667,13 +2817,17 @@
   }
 
   window.__framePickedPath = function (path) {
-    const pick = state.shortcutPick;
-    state.shortcutPick = null;
+    const pick = state.pathPick;
+    state.pathPick = null;
     const wp = state.library.find((w) => w.key === state.selectedKey);
     if (!pick || !wp || wp.path !== pick.path) return;
-    const { kind, args } = parseShortcut(state.draftProps[pick.key]);
-    if (kind !== pick.kind) return;
-    state.draftProps[pick.key] = formatShortcut({ kind, target: path, args });
+    if (pick.shortcut) {
+      const { kind, args } = parseShortcut(state.draftProps[pick.key]);
+      if (kind !== pick.shortcut) return;
+      state.draftProps[pick.key] = formatShortcut({ kind, target: path, args });
+    } else {
+      state.draftProps[pick.key] = path;
+    }
     commitProps(wp);
     renderPropertiesEditor(wp);
   };
@@ -2685,11 +2839,9 @@
     list.innerHTML = "";
 
     const editableProps = wp.properties.filter((p) => p.propType !== "text");
-    countEl.textContent = editableProps.length > 0
-      ? t("inspector.itemsCount", "{count} items", { count: editableProps.length })
-      : "";
 
     if (wp.properties.length === 0) {
+      countEl.textContent = "";
       const msg = document.createElement("div");
       msg.className = "prop-empty";
       msg.textContent = t("inspector.noProperties", "No user-configurable properties for this wallpaper.");
@@ -2700,9 +2852,10 @@
 
     footer.hidden = editableProps.length === 0;
 
-    for (const prop of wp.properties) {
+    for (const [index, prop] of wp.properties.entries()) {
       if (prop.propType === "text") {
         const h = document.createElement("div");
+        h.dataset.prop = String(index);
         h.className = "prop-heading";
         h.textContent = prop.label;
         list.appendChild(h);
@@ -2715,6 +2868,7 @@
 
       const row = document.createElement("div");
       row.className = "prop-row";
+      row.dataset.prop = String(index);
 
       const lbl = document.createElement("div");
       lbl.className = "prop-label";
@@ -2812,6 +2966,9 @@
           list.appendChild(hint);
         }
         buildShortcutEditor(wp, prop, currentVal, row);
+      } else if (["file", "directory", "scenetexture"].includes(prop.propType)) {
+        row.classList.add("is-stacked");
+        buildPathEditor(wp, prop, currentVal, row);
       } else {
         row.classList.add("is-stacked");
         const inp = document.createElement("input");
@@ -2825,6 +2982,7 @@
 
       list.appendChild(row);
     }
+    updatePropConditions(wp);
   }
 
   function formatNum(v) { return Number.isInteger(v) ? String(v) : v.toFixed(2); }

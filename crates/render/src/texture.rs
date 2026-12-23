@@ -33,7 +33,37 @@ pub struct GpuTexture {
     pub we_format_id: u32,
 }
 
+/// Writes tightly packed RGBA8 pixels. Does nothing if there are too few.
+fn write_rgba8(gpu: &GpuContext, texture: &wgpu::Texture, rgba: &[u8]) {
+    let size = texture.size();
+    let expected = (size.width as usize) * (size.height as usize) * 4;
+    if rgba.len() < expected {
+        return;
+    }
+    gpu.queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba[..expected],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size.width * 4),
+            rows_per_image: Some(size.height),
+        },
+        size,
+    );
+}
+
 impl GpuTexture {
+    /// Replaces the pixels of a texture made with [`Self::from_rgba_pixels`] with others of the same
+    /// size.
+    pub fn write_rgba_pixels(&self, gpu: &GpuContext, rgba: &[u8]) {
+        write_rgba8(gpu, &self.texture, rgba);
+    }
+
     /// Creates a 1×1 solid RGBA8 fallback texture (e.g. white or transparent black).
     #[must_use]
     pub fn solid_rgba(gpu: &GpuContext, rgba: [u8; 4], label: &str) -> Self {
@@ -147,28 +177,7 @@ impl GpuTexture {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let expected = (w as usize) * (h as usize) * 4;
-        if rgba.len() >= expected {
-            gpu.queue().write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &rgba[..expected],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * 4),
-                    rows_per_image: Some(h),
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        write_rgba8(gpu, &texture, rgba);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = create_sampler(gpu.device(), flags_raw, label);
         Self {

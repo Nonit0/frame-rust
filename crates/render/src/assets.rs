@@ -89,6 +89,12 @@ impl SceneAssetSource {
         self.we_assets_dir.as_deref()
     }
 
+    /// Value the user chose for a property, without the author's default.
+    #[must_use]
+    pub fn user_property_override(&self, key: &str) -> Option<&serde_json::Value> {
+        self.property_overrides.get(key)
+    }
+
     /// Loads default user property values from `project.json` merged with any runtime overrides.
     #[must_use]
     pub fn load_user_property_defaults(

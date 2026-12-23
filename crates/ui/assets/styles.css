@@ -892,7 +892,7 @@ html, body {
 
 .monitor-row { display: flex; align-items: center; gap: 10px; }
 .monitor-row label { font-size: 12.5px; color: var(--text-secondary); }
-.monitor-row .win-select { flex: 1; }
+.monitor-row .win-select { flex: 1; min-width: 0; }
 .action-buttons { display: flex; gap: 6px; }
 .action-buttons .win-btn-accent { flex: 1; }
 
@@ -933,9 +933,9 @@ html, body {
 .settings-narrow { max-width: 840px; }
 .page-head-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .page-title { margin: 0; font-family: var(--font-display); font-size: 22px; font-weight: 600; }
-.page-subtitle { margin: 2px 0 0 0; font-size: 12.5px; color: var(--text-tertiary); }
+.page-subtitle { margin: 2px 0 0 0; overflow-wrap: anywhere; font-size: 12.5px; color: var(--text-tertiary); }
 .page-subtitle code { font-family: var(--font-mono); color: var(--text-secondary); }
-.header-actions { display: flex; align-items: center; gap: 8px; }
+.header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 
 .win-card { background: var(--card-fill); border: 1px solid var(--stroke-card); border-top-color: var(--stroke-top); border-radius: 6px; padding: 16px; }
 .monitor-canvas { position: relative; height: 290px; background: #14171d; border: 1px solid var(--stroke-subtle); border-radius: 5px; overflow: hidden; }

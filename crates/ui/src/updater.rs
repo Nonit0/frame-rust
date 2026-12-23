@@ -26,6 +26,8 @@ pub use crate::update_types::{UpdateCheckResult, UpdateDownloadProgress};
 pub const GITHUB_REPO_OWNER: &str = "aliumutidiz";
 /// GitHub repository name queried for official releases.
 pub const GITHUB_REPO_NAME: &str = "frame-rust";
+/// This build can look for new versions.
+pub const IS_SUPPORTED: bool = true;
 /// Current compiled application version (`Cargo.toml`).
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 

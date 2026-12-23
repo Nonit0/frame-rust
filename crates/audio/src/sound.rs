@@ -5,9 +5,8 @@
 //! WASAPI output device, pausing cleanly whenever the wallpaper pauses (fullscreen,
 //! maximized window, Battery Saver, or lock screen).
 
-use std::collections::HashMap;
 use std::io::Cursor;
-
+use std::sync::Arc;
 use std::time::Instant;
 
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
@@ -53,16 +52,9 @@ pub struct SoundLayerSpec {
     pub delay_range: (f32, f32),
 }
 
-struct ActiveSoundLayer {
-    player: Player,
-    base_volume: f32,
-    /// Set when another track must be queued once the current one ends.
-    cycle: Option<TrackCycle>,
-}
-
 /// Picks what a layer plays next, and when.
 struct TrackCycle {
-    tracks: Vec<Vec<u8>>,
+    track_count: usize,
     /// Pause between plays in seconds; `(0.0, 0.0)` for looping layers with several tracks.
     delay_range: (f32, f32),
     /// Seconds left before the next play, once the current track has ended.
@@ -71,9 +63,9 @@ struct TrackCycle {
 }
 
 impl TrackCycle {
-    fn new(tracks: Vec<Vec<u8>>, delay_range: (f32, f32), seed: u64) -> Self {
+    fn new(track_count: usize, delay_range: (f32, f32), seed: u64) -> Self {
         Self {
-            tracks,
+            track_count,
             delay_range,
             wait: None,
             rng: seed | 1,
@@ -89,7 +81,7 @@ impl TrackCycle {
     }
 
     fn pick(&mut self) -> usize {
-        ((self.random() * self.tracks.len() as f32) as usize).min(self.tracks.len() - 1)
+        ((self.random() * self.track_count as f32) as usize).min(self.track_count - 1)
     }
 
     /// Advances the pause by `dt` seconds after a track ended. Returns the track to play now.
@@ -108,15 +100,17 @@ impl TrackCycle {
     }
 }
 
+type Track = Arc<[u8]>;
+
 /// Whether `bytes` is a sound file `rodio` can read.
-fn decodes(bytes: &[u8], layer: &str) -> bool {
-    Decoder::new(Cursor::new(bytes.to_vec()))
+fn decodes(bytes: &Track, layer: &str) -> bool {
+    Decoder::new(Cursor::new(Arc::clone(bytes)))
         .inspect_err(|err| tracing::warn!(layer, error = %err, "skipping scene sound track"))
         .is_ok()
 }
 
-fn append_track(player: &Player, bytes: &[u8], repeat: bool, layer: &str) -> bool {
-    match Decoder::new(Cursor::new(bytes.to_vec())) {
+fn append_track(player: &Player, bytes: &Track, repeat: bool, layer: &str) -> bool {
+    match Decoder::new(Cursor::new(Arc::clone(bytes))) {
         Ok(src) if repeat => player.append(src.repeat_infinite()),
         Ok(src) => player.append(src),
         Err(err) => {
@@ -127,21 +121,111 @@ fn append_track(player: &Player, bytes: &[u8], repeat: bool, layer: &str) -> boo
     true
 }
 
-struct TriggerableSoundLayer {
-    tracks: Vec<Vec<u8>>,
-    base_volume: f32,
+/// What a script asks of a sound layer (`thisScene.getLayer("Music").play()`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundCommand {
+    /// Name of the sound layer.
+    pub layer: String,
+    /// What to do with it.
+    pub action: SoundAction,
+}
+
+/// Action of a [`SoundCommand`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SoundAction {
+    /// Starts the layer, or resumes it when paused. A `single` layer plays once more, over what it
+    /// is already playing.
+    Play,
+    /// Holds the layer where it is.
+    Pause,
+    /// Stops the layer; the next `Play` starts it over.
+    Stop,
+    /// Sets the volume of the layer (`0.0..=1.0`).
+    Volume(f32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerState {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+struct SoundLayer {
+    name: String,
+    tracks: Vec<Track>,
+    volume: f32,
+    mode: SoundPlaybackMode,
+    delay_range: (f32, f32),
+    seed: u64,
+    state: LayerState,
     next_track: usize,
+    /// One player, or one per overlapping play of a `single` layer.
+    players: Vec<Player>,
+    /// Set when another track must be queued once the current one ends.
+    cycle: Option<TrackCycle>,
+}
+
+impl SoundLayer {
+    /// Plays the layer from the start.
+    fn begin(&mut self, sink: &MixerDeviceSink, master: f32, hold: bool) {
+        self.players.retain(|p| !p.empty());
+        // Looping one track is gapless; anything that has to choose goes through a cycle.
+        self.cycle = match self.mode {
+            SoundPlaybackMode::Random => Some(self.delay_range),
+            SoundPlaybackMode::Loop if self.tracks.len() > 1 => Some((0.0, 0.0)),
+            SoundPlaybackMode::Loop | SoundPlaybackMode::Single => None,
+        }
+        .map(|delay| TrackCycle::new(self.tracks.len(), delay, self.seed));
+        let track = match &mut self.cycle {
+            Some(cycle) => cycle.pick(),
+            None => self.next_track % self.tracks.len(),
+        };
+        self.next_track = self.next_track.wrapping_add(1);
+        let repeat = self.cycle.is_none() && self.mode == SoundPlaybackMode::Loop;
+        let player = Player::connect_new(sink.mixer());
+        player.set_volume(self.volume * master);
+        if hold {
+            player.pause();
+        }
+        if append_track(&player, &self.tracks[track], repeat, &self.name) {
+            self.players.push(player);
+            self.state = LayerState::Playing;
+        }
+    }
+
+    fn halt(&mut self) {
+        for player in self.players.drain(..) {
+            player.stop();
+        }
+        self.cycle = None;
+        self.state = LayerState::Stopped;
+    }
+
+    fn hold(&self, hold: bool) {
+        for player in &self.players {
+            if hold {
+                player.pause();
+            } else {
+                player.play();
+            }
+        }
+    }
+
+    fn apply_volume(&self, master: f32) {
+        for player in &self.players {
+            player.set_volume(self.volume * master);
+        }
+    }
 }
 
 /// Manages live playback of all `kind=Sound` layers in an active scene wallpaper.
 ///
 /// Opens an OS audio output sink lazily only when at least one valid track is supplied.
 pub struct SceneSoundPlayer {
-    // Keep `_sink` alive for the lifetime of `layers` (dropping `_sink` stops output).
-    _sink: Option<MixerDeviceSink>,
-    layers: Vec<ActiveSoundLayer>,
-    triggerable: HashMap<String, TriggerableSoundLayer>,
-    one_shots: Vec<(Player, f32)>,
+    // Dropped after `layers`, whose players write to it.
+    layers: Vec<SoundLayer>,
+    sink: Option<MixerDeviceSink>,
     master_volume: f32,
     paused: bool,
     last_tick: Instant,
@@ -154,151 +238,113 @@ impl SceneSoundPlayer {
     /// if the system has no available audio output device.
     #[must_use]
     pub fn start(specs: Vec<SoundLayerSpec>, master_volume: f32, start_paused: bool) -> Self {
-        let master = master_volume.clamp(0.0, 1.0);
+        let mut this = Self {
+            layers: Vec::new(),
+            sink: None,
+            master_volume: master_volume.clamp(0.0, 1.0),
+            paused: start_paused,
+            last_tick: Instant::now(),
+        };
         if specs.is_empty() {
-            return Self {
-                _sink: None,
-                layers: Vec::new(),
-                triggerable: HashMap::new(),
-                one_shots: Vec::new(),
-                master_volume: master,
-                paused: start_paused,
-                last_tick: Instant::now(),
-            };
+            return this;
         }
-
-        let mut sink_handle = match DeviceSinkBuilder::open_default_sink() {
-            Ok(s) => s,
+        let mut sink = match DeviceSinkBuilder::open_default_sink() {
+            Ok(sink) => sink,
             Err(err) => {
                 tracing::warn!(error = %err, "no audio output device available for scene sound layers");
-                return Self {
-                    _sink: None,
-                    layers: Vec::new(),
-                    triggerable: HashMap::new(),
-                    one_shots: Vec::new(),
-                    master_volume: master,
-                    paused: start_paused,
-                    last_tick: Instant::now(),
-                };
+                return this;
             }
         };
         // Avoid printing rodio's default drop message to stderr on clean Ctrl-C exit.
-        sink_handle.log_on_drop(false);
+        sink.log_on_drop(false);
 
-        let mut layers = Vec::new();
-        let mut triggerable = HashMap::new();
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64);
-        for (idx, mut spec) in specs.into_iter().enumerate() {
+        for (idx, spec) in specs.into_iter().enumerate() {
+            let mut tracks: Vec<Track> = spec.tracks.into_iter().map(Track::from).collect();
             // A layer that picks among tracks must not lose to one broken track.
-            if spec.tracks.len() > 1 {
-                spec.tracks.retain(|bytes| decodes(bytes, &spec.name));
+            if tracks.len() > 1 {
+                tracks.retain(|bytes| decodes(bytes, &spec.name));
             }
-            if spec.tracks.is_empty() {
+            if tracks.is_empty() {
                 continue;
             }
-            let base_volume = spec.volume.clamp(0.0, 1.0);
-            if spec.start_silent {
-                triggerable.insert(
-                    spec.name,
-                    TriggerableSoundLayer {
-                        tracks: spec.tracks,
-                        base_volume,
-                        next_track: 0,
-                    },
-                );
-                continue;
-            }
-
-            let player = Player::connect_new(sink_handle.mixer());
-            player.set_volume(base_volume * master);
-            if start_paused {
-                player.pause();
-            }
-
-            // Looping one track is gapless; anything that has to choose goes through a cycle.
-            let mut cycle = match spec.mode {
-                SoundPlaybackMode::Random => Some(spec.delay_range),
-                SoundPlaybackMode::Loop if spec.tracks.len() > 1 => Some((0.0, 0.0)),
-                SoundPlaybackMode::Loop | SoundPlaybackMode::Single => None,
-            }
-            .map(|delay| {
-                let layer_seed = (idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                TrackCycle::new(spec.tracks.clone(), delay, seed ^ layer_seed)
-            });
-            let first = cycle.as_mut().map_or(0, TrackCycle::pick);
-            let repeat = cycle.is_none() && matches!(spec.mode, SoundPlaybackMode::Loop);
-
-            if append_track(&player, &spec.tracks[first], repeat, &spec.name) {
-                layers.push(ActiveSoundLayer {
-                    player,
-                    base_volume,
-                    cycle,
-                });
-                triggerable.insert(
-                    spec.name,
-                    TriggerableSoundLayer {
-                        tracks: spec.tracks,
-                        base_volume,
-                        next_track: 0,
-                    },
-                );
-            }
-        }
-
-        if layers.is_empty() && triggerable.is_empty() {
-            return Self {
-                _sink: None,
-                layers,
-                triggerable,
-                one_shots: Vec::new(),
-                master_volume: master,
-                paused: start_paused,
-                last_tick: Instant::now(),
+            let mut layer = SoundLayer {
+                name: spec.name,
+                tracks,
+                volume: spec.volume.clamp(0.0, 1.0),
+                mode: spec.mode,
+                delay_range: spec.delay_range,
+                seed: seed ^ (idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                state: LayerState::Stopped,
+                next_track: 0,
+                players: Vec::new(),
+                cycle: None,
             };
+            if !spec.start_silent {
+                layer.begin(&sink, this.master_volume, start_paused);
+                if layer.players.is_empty() {
+                    continue;
+                }
+            }
+            this.layers.push(layer);
         }
+        if !this.layers.is_empty() {
+            this.sink = Some(sink);
+        }
+        this
+    }
 
-        Self {
-            _sink: Some(sink_handle),
-            layers,
-            triggerable,
-            one_shots: Vec::new(),
-            master_volume: master,
-            paused: start_paused,
-            last_tick: Instant::now(),
+    /// Does what a script asked of a sound layer.
+    pub fn run(&mut self, command: &SoundCommand) {
+        let Some(sink) = &self.sink else {
+            return;
+        };
+        let Some(layer) = self.layers.iter_mut().find(|l| l.name == command.layer) else {
+            return;
+        };
+        match command.action {
+            SoundAction::Play if layer.state == LayerState::Paused => {
+                layer.state = LayerState::Playing;
+                layer.hold(self.paused);
+            }
+            // A click sound asked for while nothing can be heard must not come out later.
+            SoundAction::Play if layer.mode == SoundPlaybackMode::Single => {
+                if !self.paused && self.master_volume > 1e-4 {
+                    layer.begin(sink, self.master_volume, false);
+                }
+            }
+            SoundAction::Play => {
+                if layer.state == LayerState::Stopped {
+                    layer.begin(sink, self.master_volume, self.paused);
+                }
+            }
+            SoundAction::Pause => {
+                if layer.state == LayerState::Playing {
+                    layer.state = LayerState::Paused;
+                    layer.hold(true);
+                }
+            }
+            SoundAction::Stop => layer.halt(),
+            SoundAction::Volume(volume) => {
+                layer.volume = volume.clamp(0.0, 1.0);
+                layer.apply_volume(self.master_volume);
+            }
         }
     }
 
-    /// Plays a one-shot instance of a named `kind=Sound` layer (triggered by SceneScript `layer.play()`).
-    pub fn trigger_layer(&mut self, name: &str) {
-        if self.paused || self.master_volume <= 1e-4 {
-            return;
-        }
-        let Some(ref sink) = self._sink else {
-            return;
-        };
-        self.one_shots.retain(|(p, _)| !p.empty());
-        let Some(entry) = self.triggerable.get_mut(name) else {
-            return;
-        };
-        if entry.tracks.is_empty() {
-            return;
-        }
-        let idx = entry.next_track % entry.tracks.len();
-        entry.next_track = entry.next_track.wrapping_add(1);
-        let bytes = entry.tracks[idx].clone();
-        match Decoder::new(Cursor::new(bytes)) {
-            Ok(src) => {
-                let player = Player::connect_new(sink.mixer());
-                player.set_volume(entry.base_volume * self.master_volume);
-                player.append(src);
-                self.one_shots.push((player, entry.base_volume));
-            }
-            Err(err) => {
-                tracing::warn!(layer = %name, error = %err, "failed to decode triggered sound effect");
-            }
-        }
+    /// Names of the layers that are playing, for `isPlaying()` in scripts.
+    #[must_use]
+    pub fn playing_layers(&self) -> Vec<&str> {
+        self.layers
+            .iter()
+            .filter(|layer| {
+                layer.state == LayerState::Playing
+                    && (layer.cycle.is_some() || layer.players.iter().any(|p| !p.empty()))
+            })
+            .map(|layer| layer.name.as_str())
+            .collect()
     }
 
     /// Starts the next track of `random` layers, and of looping layers with several tracks, once the
@@ -311,19 +357,21 @@ impl SceneSoundPlayer {
             return;
         }
         for layer in &mut self.layers {
-            if let Some(cycle) = &mut layer.cycle
-                && layer.player.empty()
+            if layer.state == LayerState::Playing
+                && let Some(cycle) = &mut layer.cycle
+                && let Some(player) = layer.players.first()
+                && player.empty()
                 && let Some(track) = cycle.advance(dt)
             {
-                append_track(&layer.player, &cycle.tracks[track], false, "");
+                append_track(player, &layer.tracks[track], false, &layer.name);
             }
         }
     }
 
     /// Number of actively playing/ready scene sound layers (ambient + triggerable).
     #[must_use]
-    pub fn active_layer_count(&self) -> usize {
-        self.layers.len() + self.triggerable.len().saturating_sub(self.layers.len())
+    pub const fn active_layer_count(&self) -> usize {
+        self.layers.len()
     }
 
     /// Pauses or resumes all scene sound layers cleanly (no-op if state is unchanged).
@@ -338,17 +386,9 @@ impl SceneSoundPlayer {
             self.last_tick = Instant::now();
         }
         for layer in &self.layers {
-            if paused {
-                layer.player.pause();
-            } else {
-                layer.player.play();
-            }
-        }
-        for (p, _) in &self.one_shots {
-            if paused {
-                p.pause();
-            } else {
-                p.play();
+            // Layers that a script paused stay paused.
+            if layer.state == LayerState::Playing {
+                layer.hold(paused);
             }
         }
     }
@@ -357,27 +397,17 @@ impl SceneSoundPlayer {
     pub fn set_master_volume(&mut self, volume: f32) {
         self.master_volume = volume.clamp(0.0, 1.0);
         for layer in &self.layers {
-            layer
-                .player
-                .set_volume(layer.base_volume * self.master_volume);
-        }
-        for (p, base_vol) in &self.one_shots {
-            p.set_volume(*base_vol * self.master_volume);
+            layer.apply_volume(self.master_volume);
         }
     }
 
     /// Stops all sound layers immediately.
     pub fn stop(&mut self) {
-        for layer in &self.layers {
-            layer.player.stop();
-        }
-        for (p, _) in &self.one_shots {
-            p.stop();
+        for layer in &mut self.layers {
+            layer.halt();
         }
         self.layers.clear();
-        self.one_shots.clear();
-        self.triggerable.clear();
-        self._sink = None;
+        self.sink = None;
     }
 }
 
@@ -431,15 +461,52 @@ mod tests {
         let mut player = SceneSoundPlayer::start(vec![spec, sfx], 0.0, true);
         player.set_master_volume(0.25);
         player.set_paused(false);
-        player.trigger_layer("jump");
+        player.run(&SoundCommand {
+            layer: "jump".into(),
+            action: SoundAction::Play,
+        });
         player.set_paused(true);
         player.stop();
         assert_eq!(player.active_layer_count(), 0);
     }
 
     #[test]
+    fn scripts_choose_which_music_layer_plays() {
+        let music = |name: &str, start_silent| SoundLayerSpec {
+            name: name.into(),
+            tracks: vec![build_minimal_wav_bytes(44100)],
+            volume: 1.0,
+            mode: SoundPlaybackMode::Loop,
+            start_silent,
+            delay_range: (1.0, 5.0),
+        };
+        let mut player =
+            SceneSoundPlayer::start(vec![music("a", false), music("b", true)], 0.0, false);
+        if player.active_layer_count() == 0 {
+            return; // No sound output on this machine.
+        }
+        let mut run = |layer: &str, action| {
+            player.run(&SoundCommand {
+                layer: layer.into(),
+                action,
+            });
+            player.playing_layers().join(",")
+        };
+        assert_eq!(run("a", SoundAction::Play), "a");
+        assert_eq!(run("b", SoundAction::Play), "a,b");
+        assert_eq!(run("a", SoundAction::Stop), "b");
+        assert_eq!(run("b", SoundAction::Pause), "");
+        assert_eq!(run("b", SoundAction::Play), "b");
+        assert_eq!(run("a", SoundAction::Play), "a,b");
+        run("a", SoundAction::Pause);
+        player.set_paused(true);
+        player.set_paused(false);
+        assert_eq!(player.playing_layers(), ["b"]);
+    }
+
+    #[test]
     fn random_layers_wait_between_plays_and_use_every_track() {
-        let mut cycle = TrackCycle::new(vec![vec![0], vec![1], vec![2]], (13.0, 40.0), 7);
+        let mut cycle = TrackCycle::new(3, (13.0, 40.0), 7);
         let mut played = [0usize; 3];
         let (mut elapsed, mut last) = (0.0f32, 0.0f32);
         while played.iter().sum::<usize>() < 60 {
@@ -464,7 +531,7 @@ mod tests {
 
     #[test]
     fn looping_layers_with_several_tracks_never_pause() {
-        let mut cycle = TrackCycle::new(vec![vec![0], vec![1]], (0.0, 0.0), 3);
+        let mut cycle = TrackCycle::new(2, (0.0, 0.0), 3);
         assert!((0..50).all(|_| cycle.advance(0.0).is_some()));
     }
 }

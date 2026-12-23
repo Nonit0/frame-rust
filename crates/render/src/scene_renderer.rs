@@ -14,10 +14,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::size_of;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use frame_audio::{
-    AudioSpectrumSnapshot, MediaMetadataSnapshot, SoundLayerSpec, SoundPlaybackMode,
+    AudioSpectrumSnapshot, MediaMetadataSnapshot, SoundAction, SoundCommand, SoundLayerSpec,
+    SoundPlaybackMode,
 };
 use frame_pkg::{MdlFile, TexFile};
 use frame_scene::{
@@ -25,8 +27,8 @@ use frame_scene::{
     ModelDefinition, SceneDocument, SceneObject, SceneObjectKind, parse_vec2_str, parse_vec3_str,
 };
 use frame_script::{
-    CursorHits, LAYER_KEY_SEPARATOR, SceneScriptEngine, SceneScriptOps, ScriptHandle,
-    ScriptLayerInfo, ScriptLayerOp, ScriptValue,
+    CursorHits, LAYER_KEY_SEPARATOR, SceneScriptEngine, SceneScriptOps, ScriptAnimation,
+    ScriptAnimationState, ScriptHandle, ScriptLayerInfo, ScriptLayerOp, ScriptValue,
 };
 use serde_json::Value;
 
@@ -38,7 +40,10 @@ use crate::puppet::PuppetRig;
 use crate::spritesheet::{ShownSize, SpriteSheet, frame_duration};
 use crate::text::TextQuadRenderer;
 use crate::texture::GpuTexture;
-use crate::timeline::{TimelineMode, TimelineTrack};
+use crate::timeline::{TimelineClock, TimelineMode, TimelineTrack};
+use crate::user_textures::{
+    CoverTextures, UserMedia, UserTexture, parse_user_textures, read_user_media, upload_picture,
+};
 use crate::video_tex::VideoTexturePlayer;
 use crate::we_shader::{
     ReflectedUniform, SamplerAnnotation, TranslatedShader, extract_sampler_annotations,
@@ -1347,6 +1352,8 @@ impl SpriteSheetAnim {
 
 struct AnimatedConstant {
     key: String,
+    /// Label of the constant for scripts, as given to [`SceneScriptEngine::compile_property`].
+    label: String,
     track: TimelineTrack,
     base: [f32; 4],
 }
@@ -1411,6 +1418,8 @@ struct LayerScripts {
     scale: Option<ScriptedVec3>,
     angles: Option<ScriptedVec3>,
     text: Option<ScriptedString>,
+    /// Volume of a sound layer.
+    volume: Option<ScriptedF32>,
     /// `(rig_layer_index, scripted_blend)` overrides for puppet `animationlayers[].blend`.
     puppet_blends: Vec<(usize, ScriptedF32)>,
     /// Scripted `animationlayers[].rate`.
@@ -1472,17 +1481,7 @@ impl LayerTimelines {
         let parse = |dv: Option<&DynamicValue>| -> Option<TimelineTrack> {
             let dv = dv?;
             let anim = dv.animation_json()?;
-            let track = TimelineTrack::from_animation_json(anim)?;
-            // One-shot animations paired with a script referencing `getAnimation` are explicitly
-            // triggered by script events (e.g. `mediaPropertiesChanged`) rather than auto-played.
-            if track.mode() == TimelineMode::Single
-                && dv
-                    .script_binding()
-                    .is_some_and(|(src, _)| src.contains("getAnimation"))
-            {
-                return None;
-            }
-            Some(track)
+            TimelineTrack::from_animation_json(anim)
         };
         Self {
             visible: parse(obj.visible.as_ref()).map(|t| (t, initial_visible)),
@@ -1501,6 +1500,52 @@ impl LayerTimelines {
             || self.origin.is_some()
             || self.scale.is_some()
             || self.angles.is_some()
+    }
+
+    /// Clocks of the animations with the property they move.
+    fn clocks(&self) -> impl Iterator<Item = (&'static str, &Rc<Cell<TimelineClock>>)> {
+        [
+            ("visible", self.visible.as_ref().map(|(t, _)| t)),
+            ("alpha", self.alpha.as_ref().map(|(t, _)| t)),
+            ("color", self.color.as_ref().map(|(t, _)| t)),
+            ("origin", self.origin.as_ref().map(|(t, _)| t)),
+            ("scale", self.scale.as_ref().map(|(t, _)| t)),
+            ("angles", self.angles.as_ref().map(|(t, _)| t)),
+        ]
+        .into_iter()
+        .filter_map(|(property, track)| Some((property, track?.clock())))
+    }
+
+    /// Writes what a script changed in a layer, except for the properties that an animation moves.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_mutation(
+        &self,
+        m: &ScriptLayerInfo,
+        visible: &Cell<bool>,
+        alpha: &Cell<f32>,
+        color: &Cell<[f32; 3]>,
+        origin: &Cell<[f32; 3]>,
+        scale: &Cell<[f32; 3]>,
+        angles: &Cell<[f32; 3]>,
+    ) {
+        if self.visible.is_none() {
+            visible.set(m.visible);
+        }
+        if self.alpha.is_none() {
+            alpha.set(m.alpha);
+        }
+        if self.color.is_none() {
+            color.set(m.color);
+        }
+        if self.origin.is_none() {
+            origin.set(m.origin);
+        }
+        if self.scale.is_none() {
+            scale.set(m.scale);
+        }
+        if self.angles.is_none() {
+            angles.set(m.angles.map(f32::to_radians));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1554,6 +1599,7 @@ struct PreparedParticleNode {
 /// SceneScripts or timeline animations driving `shared.*` state or timers.
 struct PreparedScriptController {
     name: String,
+    is_sound: bool,
     visible: Cell<bool>,
     origin: Cell<[f32; 3]>,
     scale: Cell<[f32; 3]>,
@@ -1952,7 +1998,13 @@ pub struct SceneRenderer {
     pending_shortcut: RefCell<Option<String>>,
     /// View of the last frame drawn on the monitor with the cursor.
     cursor_view: Cell<Option<CursorView>>,
-    pending_sound_triggers: RefCell<Vec<String>>,
+    pending_sounds: RefCell<Vec<SoundCommand>>,
+    pending_animations: RefCell<Vec<ScriptAnimationState>>,
+    /// Animations that scripts can control, by label.
+    animation_clocks: HashMap<String, Vec<Rc<Cell<TimelineClock>>>>,
+    /// Sound layers that scripts were told are playing.
+    playing_sounds: RefCell<Vec<String>>,
+    covers: CoverTextures,
     dyn_seed_counter: Cell<u64>,
     sound_specs: Vec<SoundLayerSpec>,
     uses_audio: bool,
@@ -2594,7 +2646,9 @@ impl SceneRenderer {
             let can_become_visible = self_or_ancestor_can_become_visible(obj, &obj_by_id);
             // Groups and "code" layers draw nothing, but their scripts feed the other layers.
             let is_code_only = obj.kind() == SceneObjectKind::Other && obj_has_any_script(obj);
-            if !shown_at_load || is_code_only {
+            // A script can make a hidden sound layer heard.
+            let is_silent_sound = obj.kind() == SceneObjectKind::Sound && has_dynamic_layer_scripts;
+            if (!shown_at_load && !is_silent_sound) || is_code_only {
                 let keep_drawable = (has_dynamic_layer_scripts || can_become_visible)
                     && matches!(
                         obj.kind(),
@@ -2605,71 +2659,18 @@ impl SceneRenderer {
                     );
                 if !keep_drawable {
                     if obj_has_any_script(obj) {
-                        let origin = obj
-                            .origin
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([0.0, 0.0, 0.0]);
-                        let scale = obj
-                            .scale
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([1.0, 1.0, 1.0]);
-                        let angles = obj
-                            .angles
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([0.0, 0.0, 0.0]);
-                        let color = obj
-                            .color
-                            .as_ref()
-                            .and_then(|d| dynamic_to_vec3(d, &user_props))
-                            .unwrap_or([1.0, 1.0, 1.0]);
-                        let alpha = obj
-                            .alpha
-                            .as_ref()
-                            .and_then(|d| dynamic_to_f32(d, &user_props))
-                            .unwrap_or(1.0);
-                        let timelines = LayerTimelines::from_object(
+                        let controller = prepare_script_controller(
                             obj,
                             initial_visible,
-                            origin,
-                            scale,
-                            angles,
-                            color,
-                            alpha,
-                        );
-                        let scripts = compile_layer_scripts(
                             &mut script_engine,
                             (ortho_w, ortho_h),
                             &user_props,
                             &doc.objects,
-                            obj,
-                            initial_visible,
-                            origin,
-                            scale,
-                            angles,
-                            color,
-                            alpha,
-                            "",
-                            None,
                             &mut stats,
                         );
                         node_doc_indices.push(doc_layer_idx);
                         node_obj_indices.push(idx);
-                        nodes.push(SceneNode::ScriptController(Box::new(
-                            PreparedScriptController {
-                                name: obj.name.clone(),
-                                visible: Cell::new(initial_visible),
-                                origin: Cell::new(origin),
-                                scale: Cell::new(scale),
-                                angles: Cell::new(angles),
-                                color: Cell::new(color),
-                                alpha: Cell::new(alpha),
-                                timelines,
-                                scripts,
-                            },
-                        )));
+                        nodes.push(SceneNode::ScriptController(Box::new(controller)));
                     } else {
                         skipped_layers.push(format!("[{idx}] {:?} (visible=false)", obj.name));
                     }
@@ -3449,13 +3450,31 @@ impl SceneRenderer {
                         obj.name
                     ));
                 } else {
-                    let volume = obj
-                        .volume
-                        .as_ref()
-                        .and_then(|d| dynamic_to_f32(d, &user_props))
-                        .unwrap_or(1.0);
+                    let mut volume = sound_volume(obj, &user_props);
+                    let mut heard_at_load = shown_at_load;
+                    if obj_has_any_script(obj) {
+                        let controller = prepare_script_controller(
+                            obj,
+                            initial_visible,
+                            &mut script_engine,
+                            (ortho_w, ortho_h),
+                            &user_props,
+                            &doc.objects,
+                            &mut stats,
+                        );
+                        if let Some(script) = &controller.scripts.volume {
+                            volume = script.current.get();
+                        }
+                        if let Some(script) = &controller.scripts.visible {
+                            heard_at_load &= script.current.get();
+                            controller.visible.set(script.current.get());
+                        }
+                        node_doc_indices.push(doc_layer_idx);
+                        node_obj_indices.push(idx);
+                        nodes.push(SceneNode::ScriptController(Box::new(controller)));
+                    }
                     let mode = SoundPlaybackMode::parse_str(obj.playbackmode.as_deref());
-                    let start_silent = obj.startsilent.unwrap_or(false);
+                    let start_silent = obj.startsilent.unwrap_or(false) || !heard_at_load;
                     let min_delay = obj.mintime.unwrap_or(1.0).max(0.0);
                     let max_delay = obj.maxtime.unwrap_or(5.0).max(min_delay);
                     sound_specs.push(SoundLayerSpec {
@@ -3615,6 +3634,18 @@ impl SceneRenderer {
                     }
                 }
             }
+            let mut user_textures =
+                parse_user_textures(mat_pass.unknown_fields.get("usertextures"));
+            for (slot, source) in
+                parse_user_textures(obj.instance.as_ref().and_then(|i| i.get("usertextures")))
+                    .into_iter()
+                    .enumerate()
+            {
+                if source.is_some() {
+                    user_textures.resize(user_textures.len().max(slot + 1), None);
+                    user_textures[slot] = source;
+                }
+            }
             let mut base_textures: Vec<Arc<GpuTexture>> = Vec::new();
             let mut spritesheet_anim: Option<SpriteSheetAnim> = None;
             let mut spritesheet_pages: Vec<Arc<GpuTexture>> = Vec::new();
@@ -3661,6 +3692,48 @@ impl SceneRenderer {
                     base_textures.push(Arc::clone(&fallback_transparent));
                 } else {
                     base_textures.push(Arc::clone(&fallback_white));
+                }
+            }
+
+            if !user_textures.is_empty() {
+                let size = resolve_layer_size(
+                    obj,
+                    model_def.as_ref(),
+                    &base_textures[0],
+                    ortho_w,
+                    ortho_h,
+                );
+                let scale = obj
+                    .scale
+                    .as_ref()
+                    .and_then(|d| dynamic_to_vec3(d, &user_props))
+                    .unwrap_or([1.0; 3]);
+                let screen_scale = max_viewport.map_or(1.0, |(width, height)| {
+                    (width as f32 / ortho_w as f32).max(height as f32 / ortho_h as f32)
+                });
+                let shown_px =
+                    (size[0] * scale[0].abs()).max(size[1] * scale[1].abs()) * screen_scale;
+                for (slot, source) in user_textures.iter().enumerate() {
+                    if let Some(source) = source
+                        && let Some(placeholder) = base_textures.get(slot).cloned()
+                        && let Some(texture) = load_user_texture(
+                            gpu,
+                            assets,
+                            source,
+                            &placeholder,
+                            mat_pass.textures.get(slot).and_then(Option::as_deref),
+                            shown_px,
+                            &mut tex_cache,
+                            max_uncompressed_tex_dim,
+                            &mut stats,
+                        )
+                    {
+                        base_textures[slot] = texture;
+                        if slot == 0 && spritesheet_anim.take().is_some() {
+                            spritesheet_pages.clear();
+                            mat_pass.combos.remove("SPRITESHEET");
+                        }
+                    }
                 }
             }
 
@@ -4721,11 +4794,13 @@ impl SceneRenderer {
         // Apply any cross-layer writes made during `init()` / `applyUserProperties()`
         // (e.g. selecting active character/background variants and initializing score labels).
         let mut initial_layer_ops = Vec::new();
-        let mut initial_sound_triggers = Vec::new();
+        let mut initial_sounds = Vec::new();
+        let mut initial_animations = Vec::new();
         if let Some(ref mut se) = script_engine {
             let ops = se.take_scene_ops();
             initial_layer_ops = ops.layer_ops;
-            initial_sound_triggers = ops.sound_triggers;
+            initial_sounds = ops.sounds;
+            initial_animations = ops.animations;
             let init_muts = se.take_layer_mutations();
             apply_layer_mutations(&nodes, &mut [], &init_muts);
         }
@@ -4805,9 +4880,15 @@ impl SceneRenderer {
             .as_ref()
             .is_some_and(SceneScriptEngine::uses_audio);
         let uses_audio = shader_uses_audio || script_uses_audio;
-        let uses_media = script_engine
-            .as_ref()
-            .is_some_and(SceneScriptEngine::uses_media);
+        let uses_media = !stats.covers.is_empty()
+            || script_engine
+                .as_ref()
+                .is_some_and(SceneScriptEngine::uses_media);
+        let animation_clocks = if script_engine.is_some() {
+            collect_animation_clocks(&nodes)
+        } else {
+            HashMap::new()
+        };
         let uses_pointer_buttons = nodes.iter().any(|n| match n {
             SceneNode::Image(layer) => layer.passes.iter().any(|p| {
                 p.vs_uniforms
@@ -4892,7 +4973,11 @@ impl SceneRenderer {
             pending_layer_ops: RefCell::new(initial_layer_ops),
             pending_shortcut: RefCell::new(None),
             cursor_view: Cell::new(None),
-            pending_sound_triggers: RefCell::new(initial_sound_triggers),
+            pending_sounds: RefCell::new(initial_sounds),
+            pending_animations: RefCell::new(initial_animations),
+            animation_clocks,
+            playing_sounds: RefCell::default(),
+            covers: stats.covers,
             dyn_seed_counter: Cell::new(1),
             sound_specs,
             uses_audio,
@@ -5055,16 +5140,31 @@ impl SceneRenderer {
         self.pointer_state.set(st);
     }
 
-    /// Drains any one-shot sound layer names triggered by SceneScript `layer.play()` calls.
-    pub fn take_sound_triggers(&self) -> Vec<String> {
-        std::mem::take(&mut *self.pending_sound_triggers.borrow_mut())
+    /// Takes what scripts asked of the sound layers.
+    pub fn take_sound_commands(&self) -> Vec<SoundCommand> {
+        std::mem::take(&mut *self.pending_sounds.borrow_mut())
+    }
+
+    /// Tells scripts which sound layers are playing.
+    pub fn set_playing_sounds(&self, layers: &[&str]) {
+        let Some(engine) = &self.script_engine else {
+            return;
+        };
+        let mut known = self.playing_sounds.borrow_mut();
+        if *known != layers {
+            engine.borrow_mut().set_playing_sounds(layers);
+            *known = layers.iter().map(ToString::to_string).collect();
+        }
     }
 
     /// Dispatches live Windows SMTC media metadata and playback state to SceneScript listeners.
     pub fn dispatch_media(&self, snapshot: &MediaMetadataSnapshot) {
+        let thumbnail = self
+            .covers
+            .update(snapshot.thumbnail_rev, snapshot.thumbnail_bytes.as_deref());
         if let Some(se_cell) = &self.script_engine {
             let mut se = se_cell.borrow_mut();
-            se.dispatch_media(snapshot);
+            se.dispatch_media(snapshot, thumbnail.as_ref());
             let ops = se.take_scene_ops();
             self.queue_script_ops(ops);
             let muts = se.take_layer_mutations();
@@ -5074,9 +5174,22 @@ impl SceneRenderer {
 
     fn queue_script_ops(&self, ops: SceneScriptOps) {
         self.pending_layer_ops.borrow_mut().extend(ops.layer_ops);
-        self.pending_sound_triggers
-            .borrow_mut()
-            .extend(ops.sound_triggers);
+        self.pending_sounds.borrow_mut().extend(ops.sounds);
+        self.pending_animations.borrow_mut().extend(ops.animations);
+    }
+
+    /// Moves the clocks of the animations that scripts changed.
+    fn apply_animation_states(&self, states: &[ScriptAnimationState], time_sec: f32) {
+        for state in states {
+            for clock in self.animation_clocks.get(&state.key).into_iter().flatten() {
+                clock.set(TimelineClock {
+                    frame: state.frame,
+                    since_sec: time_sec,
+                    rate: state.rate,
+                    playing: state.playing,
+                });
+            }
+        }
     }
 
     /// Takes the key of the user shortcut that the last click asked to open.
@@ -5637,7 +5750,27 @@ impl SceneRenderer {
                     if let Some(s) = &sc.scripts.visible {
                         let v = se.update_bool(s.handle, sc.visible.get());
                         s.current.set(v);
-                        sc.visible.set(v);
+                        if sc.visible.replace(v) != v && sc.is_sound {
+                            self.pending_sounds.borrow_mut().push(SoundCommand {
+                                layer: sc.name.clone(),
+                                action: if v {
+                                    SoundAction::Play
+                                } else {
+                                    SoundAction::Stop
+                                },
+                            });
+                        }
+                    }
+                    if let Some(s) = &sc.scripts.volume {
+                        let last = s.current.get();
+                        let v = se.update_f32(s.handle, last);
+                        s.current.set(v);
+                        if v != last {
+                            self.pending_sounds.borrow_mut().push(SoundCommand {
+                                layer: sc.name.clone(),
+                                action: SoundAction::Volume(v),
+                            });
+                        }
                     }
                     if let Some(s) = &sc.scripts.alpha {
                         let v = se.update_f32(s.handle, sc.alpha.get());
@@ -5810,9 +5943,10 @@ impl SceneRenderer {
         let ops = se.take_scene_ops();
         let mut all_ops = std::mem::take(&mut *self.pending_layer_ops.borrow_mut());
         all_ops.extend(ops.layer_ops);
-        self.pending_sound_triggers
-            .borrow_mut()
-            .extend(ops.sound_triggers);
+        self.pending_sounds.borrow_mut().extend(ops.sounds);
+        let mut animations = std::mem::take(&mut *self.pending_animations.borrow_mut());
+        animations.extend(ops.animations);
+        self.apply_animation_states(&animations, time_sec);
         self.apply_layer_ops(gpu, all_ops, time_sec);
         let muts = se.take_layer_mutations();
         apply_layer_mutations(&self.nodes, &mut self.dynamic_nodes.borrow_mut(), &muts);
@@ -5850,6 +5984,7 @@ impl SceneRenderer {
         time_sec: f32,
         cursor_norm: Option<(f32, f32)>,
     ) {
+        self.covers.upload(gpu);
         self.step_layer_timelines(time_sec);
 
         let (scene_view, scene_w, scene_h) = if let Some(rt) = &self.scene_rt {
@@ -8174,6 +8309,8 @@ struct LoadStats {
     unsupported_video_texture: Option<String>,
     video_textures: Vec<(Arc<GpuTexture>, VideoTexturePlayer)>,
     max_video_tex_dim: Option<u32>,
+    /// Textures that show the cover of the music that is playing.
+    covers: CoverTextures,
     /// Animated textures by file. `None` if the texture has a single image.
     sheets: HashMap<String, Option<Arc<SpriteSheet>>>,
     /// Layers that show each texture.
@@ -8261,6 +8398,7 @@ fn obj_has_any_script(obj: &SceneObject) -> bool {
         || obj.alpha.as_ref().is_some_and(DynamicValue::has_script)
         || obj.color.as_ref().is_some_and(DynamicValue::has_script)
         || obj.text.as_ref().is_some_and(DynamicValue::has_script)
+        || obj.volume.as_ref().is_some_and(DynamicValue::has_script)
         || obj.effects.iter().any(|eff| {
             eff.visible.as_ref().is_some_and(DynamicValue::has_script)
                 || eff.passes.iter().any(|p| {
@@ -8271,28 +8409,167 @@ fn obj_has_any_script(obj: &SceneObject) -> bool {
         })
 }
 
+/// Clocks of every animation in the scene, by the label scripts know it by.
+fn collect_animation_clocks(nodes: &[SceneNode]) -> HashMap<String, Vec<Rc<Cell<TimelineClock>>>> {
+    let mut out: HashMap<String, Vec<Rc<Cell<TimelineClock>>>> = HashMap::new();
+    for node in nodes {
+        let (name, timelines) = match node {
+            SceneNode::Image(n) => (&n.name, &n.timelines),
+            SceneNode::Model3D(n) => (&n.name, &n.timelines),
+            SceneNode::Text(n) => (&n.name, &n.timelines),
+            SceneNode::Particle(n) => (&n.name, &n.timelines),
+            SceneNode::ScriptController(n) => (&n.name, &n.timelines),
+        };
+        for (property, clock) in timelines.clocks() {
+            out.entry(format!("{name}.{property}"))
+                .or_default()
+                .push(Rc::clone(clock));
+        }
+        let mut add_constants = |pass: &CompiledPass| {
+            for constant in &pass.animated_constants {
+                out.entry(constant.label.clone())
+                    .or_default()
+                    .push(Rc::clone(constant.track.clock()));
+            }
+        };
+        match node {
+            SceneNode::Image(n) => n.passes.iter().for_each(&mut add_constants),
+            SceneNode::Model3D(n) => n.submeshes.iter().for_each(|sub| add_constants(&sub.pass)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Loads the picture that takes the place of `placeholder`, if there is one.
+///
+/// `shown_px` is the size of the layer in pixels: there is no use in a larger picture.
+#[allow(clippy::too_many_arguments)]
+fn load_user_texture(
+    gpu: &GpuContext,
+    assets: &SceneAssetSource,
+    source: &UserTexture,
+    placeholder: &Arc<GpuTexture>,
+    placeholder_ref: Option<&str>,
+    shown_px: f32,
+    tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
+    max_uncompressed_dim: Option<u32>,
+    stats: &mut LoadStats,
+) -> Option<Arc<GpuTexture>> {
+    let property = match source {
+        UserTexture::Property(property) => property,
+        UserTexture::Cover | UserTexture::PreviousCover => {
+            let bytes = placeholder_ref
+                .and_then(|tex_ref| assets.read_texture_bytes(tex_ref))
+                .map(|(_, bytes)| bytes);
+            return Some(stats.covers.add(
+                gpu,
+                placeholder,
+                bytes.as_deref(),
+                *source == UserTexture::PreviousCover,
+            ));
+        }
+    };
+    // Files outside the wallpaper are read only if the user chose them, never because
+    // `project.json` says so.
+    let path = assets
+        .user_property_override(property)
+        .and_then(Value::as_str)
+        .map(|value| Path::new(value.trim()))
+        .filter(|path| path.is_absolute())?;
+    let max_dim = ((shown_px * 1.5).ceil() as u32).clamp(64, MAX_RT_DIM);
+    let key = format!("user:{max_dim}:{}", path.display());
+    if let Some(cached) = tex_cache.get(&key) {
+        return Some(Arc::clone(cached));
+    }
+    let texture = match read_user_media(path, max_dim) {
+        Ok(UserMedia::Picture(picture)) => {
+            stats.uncompressed_textures += 1;
+            Arc::new(upload_picture(gpu, &picture, placeholder, property))
+        }
+        Ok(UserMedia::Video(bytes)) => {
+            let max_dim = stats.max_video_tex_dim.or(max_uncompressed_dim);
+            match VideoTexturePlayer::from_mp4_bytes(
+                gpu,
+                &bytes,
+                placeholder.flags,
+                property,
+                max_dim,
+            ) {
+                Ok((player, mut texture)) => {
+                    texture.natural_size = placeholder.natural_size;
+                    let texture = Arc::new(texture);
+                    stats.video_textures.push((Arc::clone(&texture), player));
+                    texture
+                }
+                Err(err) => {
+                    tracing::warn!(%property, %err, "failed to play the chosen video");
+                    return None;
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%property, %err, "failed to load the chosen picture");
+            return None;
+        }
+    };
+    tex_cache.insert(key, Arc::clone(&texture));
+    Some(texture)
+}
+
 /// Extracts a timeline-animated shader constant from a raw `constantshadervalues` JSON value.
 fn extract_animated_constant(
+    label_prefix: &str,
     key: &str,
     raw_v: &Value,
     resolved: &Value,
 ) -> Option<AnimatedConstant> {
     let anim = raw_v.get("animation")?;
     let track = TimelineTrack::from_animation_json(anim)?;
-    if track.mode() == TimelineMode::Single
-        && raw_v
-            .get("script")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.contains("getAnimation"))
-    {
-        return None;
-    }
     let base = json_value_to_vec4(resolved);
     Some(AnimatedConstant {
         key: key.to_string(),
+        label: format!("{label_prefix}.{key}"),
         track,
         base,
     })
+}
+
+/// Describes a timeline animation to the scripts, which control it with `getAnimation()`.
+fn script_animation(label: String, animation: &Value) -> Option<ScriptAnimation> {
+    let track = TimelineTrack::from_animation_json(animation)?;
+    let name = animation
+        .get("options")
+        .and_then(|options| options.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Some(ScriptAnimation {
+        key: label,
+        name: name.to_string(),
+        fps: track.fps(),
+        length: track.length(),
+        mode: match track.mode() {
+            TimelineMode::Loop => "loop",
+            TimelineMode::Mirror => "mirror",
+            TimelineMode::Single => "single",
+        },
+        playing: track.clock().get().playing,
+    })
+}
+
+/// Lets scripts control the animation of a shader constant of `layer`.
+fn register_constant_animation(
+    engine: Option<&mut SceneScriptEngine>,
+    layer: &str,
+    constant: &AnimatedConstant,
+    raw_value: &Value,
+) {
+    if let Some(engine) = engine
+        && let Some(animation) = raw_value.get("animation")
+        && let Some(info) = script_animation(constant.label.clone(), animation)
+    {
+        engine.register_animation(layer, &info);
+    }
 }
 
 fn json_value_to_vec4(v: &Value) -> [f32; 4] {
@@ -8609,44 +8886,41 @@ fn apply_layer_mutations(
         match node {
             SceneNode::Particle(pn) => {
                 if let Some(m) = muts.get(&pn.name) {
-                    pn.visible.set(m.visible);
-                    pn.origin.set(m.origin);
-                    pn.scale.set(m.scale);
-                    pn.angles.set([
-                        m.angles[0].to_radians(),
-                        m.angles[1].to_radians(),
-                        m.angles[2].to_radians(),
-                    ]);
-                    pn.alpha.set(m.alpha);
-                    pn.color.set(m.color);
+                    pn.timelines.apply_mutation(
+                        m,
+                        &pn.visible,
+                        &pn.alpha,
+                        &pn.color,
+                        &pn.origin,
+                        &pn.scale,
+                        &pn.angles,
+                    );
                 }
             }
             SceneNode::ScriptController(sc) => {
                 if let Some(m) = muts.get(&sc.name) {
-                    sc.visible.set(m.visible);
-                    sc.origin.set(m.origin);
-                    sc.scale.set(m.scale);
-                    sc.angles.set([
-                        m.angles[0].to_radians(),
-                        m.angles[1].to_radians(),
-                        m.angles[2].to_radians(),
-                    ]);
-                    sc.alpha.set(m.alpha);
-                    sc.color.set(m.color);
+                    sc.timelines.apply_mutation(
+                        m,
+                        &sc.visible,
+                        &sc.alpha,
+                        &sc.color,
+                        &sc.origin,
+                        &sc.scale,
+                        &sc.angles,
+                    );
                 }
             }
             SceneNode::Image(layer) => {
                 if let Some(m) = muts.get(&layer.name) {
-                    layer.visible.set(m.visible);
-                    layer.origin.set(m.origin);
-                    layer.scale.set(m.scale);
-                    layer.angles.set([
-                        m.angles[0].to_radians(),
-                        m.angles[1].to_radians(),
-                        m.angles[2].to_radians(),
-                    ]);
-                    layer.alpha.set(m.alpha);
-                    layer.color.set(m.color);
+                    layer.timelines.apply_mutation(
+                        m,
+                        &layer.visible,
+                        &layer.alpha,
+                        &layer.color,
+                        &layer.origin,
+                        &layer.scale,
+                        &layer.angles,
+                    );
                     if m.alignment.is_some() {
                         let (size, center) = layer.quad;
                         let pivot = alignment_pivot(m.alignment.as_deref());
@@ -8685,16 +8959,15 @@ fn apply_layer_mutations(
             }
             SceneNode::Text(tl) => {
                 if let Some(m) = muts.get(&tl.name) {
-                    tl.visible.set(m.visible);
-                    tl.origin.set(m.origin);
-                    tl.scale.set(m.scale);
-                    tl.angles.set([
-                        m.angles[0].to_radians(),
-                        m.angles[1].to_radians(),
-                        m.angles[2].to_radians(),
-                    ]);
-                    tl.alpha.set(m.alpha);
-                    tl.color.set(m.color);
+                    tl.timelines.apply_mutation(
+                        m,
+                        &tl.visible,
+                        &tl.alpha,
+                        &tl.color,
+                        &tl.origin,
+                        &tl.scale,
+                        &tl.angles,
+                    );
                     *tl.runtime_text.borrow_mut() = Some(m.text.clone());
                     if let Some(s) = &tl.scripts.visible {
                         s.current.set(m.visible);
@@ -8721,16 +8994,15 @@ fn apply_layer_mutations(
             }
             SceneNode::Model3D(m3d) => {
                 if let Some(m) = muts.get(&m3d.name) {
-                    m3d.visible.set(m.visible);
-                    m3d.origin.set(m.origin);
-                    m3d.scale.set(m.scale);
-                    m3d.angles.set([
-                        m.angles[0].to_radians(),
-                        m.angles[1].to_radians(),
-                        m.angles[2].to_radians(),
-                    ]);
-                    m3d.alpha.set(m.alpha);
-                    m3d.color.set(m.color);
+                    m3d.timelines.apply_mutation(
+                        m,
+                        &m3d.visible,
+                        &m3d.alpha,
+                        &m3d.color,
+                        &m3d.origin,
+                        &m3d.scale,
+                        &m3d.angles,
+                    );
                     if let Some(s) = &m3d.scripts.visible {
                         s.current.set(m.visible);
                     }
@@ -8753,6 +9025,13 @@ fn apply_layer_mutations(
             }
         }
     }
+}
+
+fn sound_volume(obj: &SceneObject, user_props: &BTreeMap<String, Value>) -> f32 {
+    obj.volume
+        .as_ref()
+        .and_then(|d| dynamic_to_f32(d, user_props))
+        .unwrap_or(1.0)
 }
 
 fn ensure_script_engine<'a>(
@@ -8826,6 +9105,33 @@ fn ensure_script_engine<'a>(
                         tex_frame: None,
                         alignment: obj.alignment.clone(),
                     });
+                    for (property, value) in [
+                        ("visible", &obj.visible),
+                        ("alpha", &obj.alpha),
+                        ("color", &obj.color),
+                        ("origin", &obj.origin),
+                        ("scale", &obj.scale),
+                        ("angles", &obj.angles),
+                    ] {
+                        if let Some(info) = value
+                            .as_ref()
+                            .and_then(DynamicValue::animation_json)
+                            .and_then(|json| {
+                                script_animation(format!("{}.{property}", obj.name), json)
+                            })
+                        {
+                            se.register_animation(&obj.name, &info);
+                        }
+                    }
+                    if obj.kind() == SceneObjectKind::Sound {
+                        let mode = SoundPlaybackMode::parse_str(obj.playbackmode.as_deref());
+                        se.register_sound(
+                            &obj.name,
+                            mode == SoundPlaybackMode::Single,
+                            obj.startsilent.unwrap_or(false),
+                            sound_volume(obj, user_props),
+                        );
+                    }
                 }
                 se.set_layer_order(all_objects.iter().map(|obj| obj.name.as_str()));
                 *e = Some(se);
@@ -8837,6 +9143,73 @@ fn ensure_script_engine<'a>(
         }
     }
     e.as_mut()
+}
+
+/// Prepares a layer that draws nothing but has scripts to run.
+fn prepare_script_controller(
+    obj: &SceneObject,
+    initial_visible: bool,
+    script_engine: &mut Option<SceneScriptEngine>,
+    canvas_size: (u32, u32),
+    user_props: &BTreeMap<String, Value>,
+    all_objects: &[SceneObject],
+    stats: &mut LoadStats,
+) -> PreparedScriptController {
+    let origin = obj
+        .origin
+        .as_ref()
+        .and_then(|d| dynamic_to_vec3(d, user_props))
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let scale = obj
+        .scale
+        .as_ref()
+        .and_then(|d| dynamic_to_vec3(d, user_props))
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let angles = obj
+        .angles
+        .as_ref()
+        .and_then(|d| dynamic_to_vec3(d, user_props))
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let color = obj
+        .color
+        .as_ref()
+        .and_then(|d| dynamic_to_vec3(d, user_props))
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let alpha = obj
+        .alpha
+        .as_ref()
+        .and_then(|d| dynamic_to_f32(d, user_props))
+        .unwrap_or(1.0);
+    let timelines =
+        LayerTimelines::from_object(obj, initial_visible, origin, scale, angles, color, alpha);
+    let scripts = compile_layer_scripts(
+        script_engine,
+        canvas_size,
+        user_props,
+        all_objects,
+        obj,
+        initial_visible,
+        origin,
+        scale,
+        angles,
+        color,
+        alpha,
+        "",
+        None,
+        stats,
+    );
+    PreparedScriptController {
+        name: obj.name.clone(),
+        is_sound: obj.kind() == SceneObjectKind::Sound,
+        visible: Cell::new(initial_visible),
+        origin: Cell::new(origin),
+        scale: Cell::new(scale),
+        angles: Cell::new(angles),
+        color: Cell::new(color),
+        alpha: Cell::new(alpha),
+        timelines,
+        scripts,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9047,6 +9420,34 @@ fn compile_layer_scripts(
                 out.text = Some(ScriptedString {
                     handle,
                     current: RefCell::new(init_s),
+                });
+                stats.scripts_loaded += 1;
+            }
+            Err(err) => tracing::warn!("{err}"),
+        }
+    }
+
+    if obj.kind() == SceneObjectKind::Sound
+        && let Some((src, sp)) = obj.volume.as_ref().and_then(DynamicValue::script_binding)
+        && let Some(se) = ensure_script_engine(engine, canvas_size, user_props, all_objects)
+    {
+        let volume = sound_volume(obj, user_props);
+        match se.compile_property(
+            &format!("{}.volume", obj.name),
+            src,
+            sp,
+            user_props,
+            &ScriptValue::Float(volume),
+            &layer_info,
+        ) {
+            Ok((handle, init_val)) => {
+                let init_f = match init_val {
+                    ScriptValue::Float(v) => v,
+                    _ => volume,
+                };
+                out.volume = Some(ScriptedF32 {
+                    handle,
+                    current: Cell::new(init_f),
                 });
                 stats.scripts_loaded += 1;
             }
@@ -9405,6 +9806,31 @@ fn build_layer_effect_passes(
                 }
             }
 
+            for list in [
+                mat_pass.unknown_fields.get("usertextures"),
+                scene_override.and_then(|ov| ov.unknown_fields.get("usertextures")),
+            ] {
+                for (slot, source) in parse_user_textures(list).iter().enumerate() {
+                    if let Some(source) = source
+                        && let Some(placeholder) = resolved_textures.get(slot).cloned()
+                        && let Some(texture) = load_user_texture(
+                            gpu,
+                            assets,
+                            source,
+                            &placeholder,
+                            tex_refs[slot].as_deref(),
+                            MAX_RT_DIM as f32,
+                            tex_cache,
+                            max_uncompressed_tex_dim,
+                            stats,
+                        )
+                    {
+                        resolved_textures[slot] = texture;
+                        slot_is_bound[slot] = true;
+                    }
+                }
+            }
+
             // Next, apply explicit `pass_spec.bind` entries (e.g. `previous` -> slot 0/1, `_rt_*`).
             for b in &pass_spec.bind {
                 if b.index >= resolved_textures.len() {
@@ -9504,8 +9930,22 @@ fn build_layer_effect_passes(
             let mut animated_constants: Vec<AnimatedConstant> = Vec::new();
             for (k, raw_v) in &raw_const_anims {
                 if let Some(resolved) = constants.get(k)
-                    && let Some(ac) = extract_animated_constant(k, raw_v, resolved)
+                    && let Some(ac) = extract_animated_constant(
+                        &format!("{layer_name}.{shader_name}"),
+                        k,
+                        raw_v,
+                        resolved,
+                    )
                 {
+                    if raw_const_scripts.contains_key(k) {
+                        ensure_script_engine(script_engine, canvas_size, user_props, all_objects);
+                    }
+                    register_constant_animation(
+                        script_engine.as_mut(),
+                        &layer_info.name,
+                        &ac,
+                        raw_v,
+                    );
                     animated_constants.push(ac);
                 }
             }
@@ -9893,7 +10333,13 @@ fn compile_model3d_submesh_pass(
     let shader_label = mat_pass.shader.as_deref().unwrap_or("generic4");
     for (k, v) in &mat_pass.constantshadervalues {
         let resolved = resolve_maybe_dynamic(v, user_props);
-        if let Some(ac) = extract_animated_constant(k, v, &resolved) {
+        if let Some(ac) =
+            extract_animated_constant(&format!("{label}.{shader_label}"), k, v, &resolved)
+        {
+            if v.get("script").is_some() {
+                ensure_script_engine(script_engine, canvas_size, user_props, all_objects);
+            }
+            register_constant_animation(script_engine.as_mut(), &layer_info.name, &ac, v);
             animated_constants.push(ac);
         }
         if let Some(src) = v.get("script").and_then(Value::as_str)
@@ -10092,7 +10538,7 @@ fn compile_material_pass(
     apply_user_shader_values(&mat_pass.usershadervalues, user_props, &mut constants);
     for (k, v) in &mat_pass.constantshadervalues {
         let resolved = resolve_maybe_dynamic(v, user_props);
-        if let Some(ac) = extract_animated_constant(k, v, &resolved) {
+        if let Some(ac) = extract_animated_constant("", k, v, &resolved) {
             animated_constants.push(ac);
         }
         constants.insert(k.clone(), resolved);

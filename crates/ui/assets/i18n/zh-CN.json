@@ -672,5 +672,10 @@
   "shortcut.address": "网站地址",
   "shortcut.commandLine": "命令",
   "shortcut.arguments": "程序参数（可选）",
-  "shortcut.hint": "选择点击此壁纸各部分时要打开的内容。请仅使用您信任的程序、网址和命令。"
+  "shortcut.hint": "选择点击此壁纸各部分时要打开的内容。请仅使用您信任的程序、网址和命令。",
+  "prop.ownFile": "壁纸自带的文件",
+  "prop.clearFile": "移除",
+  "dialog.chooseMedia": "选择图片或视频",
+  "dialog.filter.media": "图片和视频",
+  "dialog.filter.anyFile": "所有文件"
 }

@@ -5,7 +5,25 @@
 //! `constantshadervalues` (`c0`..`c3` cubic Bezier keyframe channels with
 //! `options: { fps, length, mode, wraploop }` and `relative: bool`).
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use serde_json::Value;
+
+/// Where a timeline is and how it advances. Scripts change it with `getAnimation()`.
+///
+/// Its position is a function of the scene time, so it needs no update every frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimelineClock {
+    /// Frame at `since_sec`, before wrapping.
+    pub frame: f32,
+    /// Scene time in seconds when `frame` was set.
+    pub since_sec: f32,
+    /// Speed, `1.0` by default.
+    pub rate: f32,
+    /// Whether it advances.
+    pub playing: bool,
+}
 
 /// Playback wrap mode for a timeline animation track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +228,7 @@ pub struct TimelineTrack {
     wrap_loop: bool,
     relative: bool,
     channels: [TimelineChannel; 4],
+    clock: Rc<Cell<TimelineClock>>,
 }
 
 impl TimelineTrack {
@@ -274,6 +293,10 @@ impl TimelineTrack {
             .and_then(|o| o.get("wraploop"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let start_paused = opts
+            .and_then(|o| o.get("startpaused"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let relative = obj
             .get("relative")
             .and_then(Value::as_bool)
@@ -286,7 +309,31 @@ impl TimelineTrack {
             wrap_loop,
             relative,
             channels: [c0, c1, c2, c3],
+            clock: Rc::new(Cell::new(TimelineClock {
+                frame: 0.0,
+                since_sec: 0.0,
+                rate: 1.0,
+                playing: !start_paused,
+            })),
         })
+    }
+
+    /// The clock of this track, shared with its clones.
+    #[must_use]
+    pub const fn clock(&self) -> &Rc<Cell<TimelineClock>> {
+        &self.clock
+    }
+
+    /// Frames per second at normal speed.
+    #[must_use]
+    pub const fn fps(&self) -> f32 {
+        self.fps
+    }
+
+    /// Length in frames.
+    #[must_use]
+    pub const fn length(&self) -> f32 {
+        self.length
     }
 
     /// Returns the track's playback wrap mode.
@@ -301,9 +348,15 @@ impl TimelineTrack {
         if self.length <= 0.0 || self.fps <= 0.0 {
             return 0.0;
         }
-        let raw = (time_sec * self.fps).max(0.0);
+        let clock = self.clock.get();
+        let elapsed = if clock.playing {
+            (time_sec - clock.since_sec).max(0.0) * self.fps * clock.rate
+        } else {
+            0.0
+        };
+        let raw = clock.frame + elapsed;
         match self.mode {
-            TimelineMode::Single => raw.min(self.length),
+            TimelineMode::Single => raw.clamp(0.0, self.length),
             TimelineMode::Loop => raw.rem_euclid(self.length),
             TimelineMode::Mirror => {
                 let period = self.length * 2.0;
@@ -392,6 +445,24 @@ mod tests {
         assert!(v0[1].abs() < 1e-4);
         assert!((v_mid[1] - std::f32::consts::PI).abs() < 0.05);
         assert!(v_wrap[1].abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_track_that_starts_paused_waits_for_its_clock() {
+        let track = TimelineTrack::from_animation_json(&json!({
+            "c0": [{ "frame": 0, "value": 0.0 }, { "frame": 10, "value": 1.0 }],
+            "options": { "fps": 10.0, "length": 10, "mode": "single", "startpaused": true }
+        }))
+        .expect("track");
+        assert_eq!(track.eval_f32(5.0, 0.5), 0.0);
+        track.clock().set(TimelineClock {
+            frame: 0.0,
+            since_sec: 5.0,
+            rate: 2.0,
+            playing: true,
+        });
+        assert!((track.eval_f32(5.25, 0.5) - 0.5).abs() < 1e-4);
+        assert!((track.eval_f32(9.0, 0.5) - 1.0).abs() < 1e-4);
     }
 
     #[test]

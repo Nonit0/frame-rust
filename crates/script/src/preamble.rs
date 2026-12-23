@@ -579,7 +579,8 @@ globalThis.__weLayerList = [];
 globalThis.__weLayerOrder = [];
 globalThis.__weMutatedLayers = Object.create(null);
 globalThis.__weLayerOps = [];
-globalThis.__weSoundTriggers = [];
+globalThis.__weSoundCommands = [];
+globalThis.__weAnimations = [];
 globalThis.__weShortcutRequests = [];
 globalThis.__weShortcutAllowed = false;
 globalThis.__weShortcutUsed = false;
@@ -712,17 +713,42 @@ globalThis.__weRegisterLayer = function(d) {
         get alpha() { return this.__alpha; },
         set alpha(v) { this.__alpha = Number(v) || 0; markDirty(); },
         get visible() { return this.__visible; },
-        set visible(v) { this.__visible = Boolean(v); markDirty(); },
+        set visible(v) {
+            const shown = Boolean(v);
+            // A hidden sound layer cannot be heard.
+            if (this.__sound && shown !== this.__visible) {
+                if (!shown) this.stop();
+                else if (!this.__sound.startSilent) this.play();
+            }
+            this.__visible = shown;
+            markDirty();
+        },
         get color() { return this.__color.copy(); },
         set color(v) { this.__color = new Vec3(v); markDirty(); },
         get text() { return this.__text; },
         set text(v) { this.__text = String(v == null ? '' : v); markDirty(); },
         get alignment() { return this.__alignment; },
         set alignment(v) { this.__alignment = String(v || 'center'); markDirty(); },
-        play() { globalThis.__weSoundTriggers.push(name); },
-        stop() {},
-        pause() {},
-        isPlaying() { return false; },
+        // `{ single, startSilent, playing, volume }` for sound layers.
+        __sound: null,
+        __animations: [],
+        play() { this.__soundCommand('play', true); },
+        stop() { this.__soundCommand('stop', false); },
+        pause() { this.__soundCommand('pause', false); },
+        isPlaying() { return !!this.__sound && this.__sound.playing; },
+        get volume() { return this.__sound ? this.__sound.volume : 1.0; },
+        set volume(v) {
+            const volume = Math.min(1, Math.max(0, Number(v) || 0));
+            if (!this.__sound || this.__sound.volume === volume) return;
+            this.__sound.volume = volume;
+            globalThis.__weSoundCommands.push({ layer: name, action: 'volume', value: volume });
+        },
+        __soundCommand(action, playing) {
+            if (!this.__sound) return;
+            // Only the player knows when a sound that plays once is over.
+            if (!playing || !this.__sound.single) this.__sound.playing = playing;
+            globalThis.__weSoundCommands.push({ layer: name, action: action });
+        },
         getMaterial() { return {}; },
         getEffect(nameOrIdx) {
             return {
@@ -733,8 +759,12 @@ globalThis.__weRegisterLayer = function(d) {
         },
         getEffectCount() { return 0; },
         getAnimation(animName) {
+            const wanted = String(animName == null ? '' : animName);
+            const known = this.__animations;
+            const found = known.find((a) => a.name === wanted) || (wanted === '' ? known[0] : null);
+            if (found) return found;
             return {
-                name: String(animName == null ? '' : animName),
+                name: wanted,
                 rate: 1.0,
                 blend: 1.0,
                 play() {},
@@ -774,7 +804,6 @@ globalThis.__weRegisterLayer = function(d) {
         parallaxDepth: new Vec2(0, 0),
         solid: false,
         id: 0,
-        volume: 1.0,
         getTextureAnimation() {
             const self = this;
             return {
@@ -835,6 +864,100 @@ globalThis.__weRegisterLayer = function(d) {
     return layer;
 };
 
+// Controls for a timeline animation. The renderer computes the frame from the scene time, so it only
+// needs to know when a script changes something.
+globalThis.__weRegisterAnimation = function(layerName, d) {
+    const layer = globalThis.__weLayers[layerName];
+    if (!layer || layer.__animations.some((a) => a.__key === d.key)) return;
+    let frame = 0;
+    let rate = 1.0;
+    let playing = !!d.playing;
+    const animation = {
+        name: d.name,
+        blend: 1.0,
+        __key: d.key,
+        __changed: false,
+        get fps() { return d.fps; },
+        get frameCount() { return d.length; },
+        get duration() { return d.fps > 0 ? d.length / d.fps : 0; },
+        get rate() { return rate; },
+        set rate(v) { rate = Number(v) || 0; this.__changed = true; },
+        play() {
+            if (playing) return;
+            // One that plays once starts over after it ends.
+            if (d.mode === 'single' && frame >= d.length) frame = 0;
+            playing = true;
+            this.__changed = true;
+        },
+        pause() {
+            if (!playing) return;
+            playing = false;
+            this.__changed = true;
+        },
+        stop() {
+            frame = 0;
+            playing = false;
+            this.__changed = true;
+        },
+        isPlaying() { return playing; },
+        getFrame() {
+            if (d.mode !== 'mirror' || d.length <= 0) return frame;
+            return frame <= d.length ? frame : 2 * d.length - frame;
+        },
+        setFrame(v) {
+            frame = Math.min(d.length, Math.max(0, Number(v) || 0));
+            this.__changed = true;
+        },
+        __tick(frametime) {
+            if (!playing) return;
+            frame += frametime * d.fps * rate;
+            if (d.mode === 'single') {
+                frame = Math.max(0, frame);
+                if (frame >= d.length) {
+                    frame = d.length;
+                    playing = false;
+                }
+                return;
+            }
+            const period = d.mode === 'mirror' ? 2 * d.length : d.length;
+            if (period > 0) frame = ((frame % period) + period) % period;
+        },
+        __state() { return { key: d.key, frame: frame, rate: rate, playing: playing }; },
+    };
+    layer.__animations.push(animation);
+    globalThis.__weAnimations.push(animation);
+};
+
+// What a script sees as `thisObject`: its layer, but `getAnimation()` without a name is the animation
+// of the property the script is on.
+globalThis.__weThisObject = function(layer, key) {
+    const own = layer.__animations.find((a) => a.__key === key);
+    if (!own) return layer;
+    return new Proxy(layer, {
+        get(target, prop) {
+            if (prop === 'getAnimation') {
+                return (name) => (name == null || name === '' ? own : target.getAnimation(name));
+            }
+            return Reflect.get(target, prop, target);
+        },
+        set(target, prop, value) { return Reflect.set(target, prop, value, target); },
+    });
+};
+
+globalThis.__weRegisterSound = function(layerName, d) {
+    const layer = globalThis.__weLayers[layerName];
+    if (!layer) return;
+    d.playing = d.playing && layer.__visible;
+    layer.__sound = d;
+};
+
+globalThis.__weSetPlayingSounds = function(names) {
+    const layers = globalThis.__weLayerList;
+    for (let i = 0; i < layers.length; i++) {
+        if (layers[i].__sound) layers[i].__sound.playing = names.includes(layers[i].__key);
+    }
+};
+
 globalThis.__weSetLayerTexAnim = function(name, frameCount, duration) {
     const l = globalThis.__weLayers[name];
     if (!l) return;
@@ -870,20 +993,29 @@ globalThis.__weTakeLayerMutations = function() {
 globalThis.__weTakeSceneOps = function() {
     // A handler stopped by the time limit never gets to clear this.
     globalThis.__weShortcutAllowed = false;
+    const animations = [];
+    for (let i = 0; i < globalThis.__weAnimations.length; i++) {
+        const animation = globalThis.__weAnimations[i];
+        if (!animation.__changed) continue;
+        animation.__changed = false;
+        animations.push(animation.__state());
+    }
     if (
+        animations.length === 0 &&
         globalThis.__weLayerOps.length === 0 &&
-        globalThis.__weSoundTriggers.length === 0 &&
+        globalThis.__weSoundCommands.length === 0 &&
         globalThis.__weShortcutRequests.length === 0
     ) {
         return null;
     }
     const payload = {
         layerOps: globalThis.__weLayerOps,
-        soundTriggers: globalThis.__weSoundTriggers,
+        soundCommands: globalThis.__weSoundCommands,
+        animations: animations,
         shortcuts: globalThis.__weShortcutRequests,
     };
     globalThis.__weLayerOps = [];
-    globalThis.__weSoundTriggers = [];
+    globalThis.__weSoundCommands = [];
     globalThis.__weShortcutRequests = [];
     return JSON.stringify(payload);
 };
@@ -987,6 +1119,10 @@ globalThis.__weTickFrame = function(frametime, runtime, cx, cy, cz) {
     globalThis.input.cursorScreenPosition.x = cx / cw;
     globalThis.input.cursorScreenPosition.y = cy / ch;
 
+    for (let i = 0; i < globalThis.__weAnimations.length; i++) {
+        globalThis.__weAnimations[i].__tick(Math.max(0, frametime));
+    }
+
     const layers = globalThis.__weLayerList;
     for (let i = 0; i < layers.length; i++) {
         const l = layers[i];
@@ -1053,14 +1189,14 @@ globalThis.__weHasAudioBuffers = function() {
 globalThis.__weHasMediaListeners = function() {
     for (let i = 0; i < globalThis.__weScripts.length; i++) {
         const rec = globalThis.__weScripts[i];
-        if (rec && (rec.mediaPropertiesChanged || rec.mediaPlaybackChanged || rec.mediaTimelineChanged || rec.mediaStatusChanged)) {
+        if (rec && (rec.mediaPropertiesChanged || rec.mediaPlaybackChanged || rec.mediaTimelineChanged || rec.mediaStatusChanged || rec.mediaThumbnailChanged)) {
             return true;
         }
     }
     return false;
 };
 
-globalThis.__weDispatchMedia = function(propsEvent, playbackState, positionSec, durationSec) {
+globalThis.__weDispatchMedia = function(propsEvent, playbackState, positionSec, durationSec, thumbnail) {
     const statusEvent = { enabled: true };
     const playbackEvent = {
         state: playbackState,
@@ -1072,9 +1208,24 @@ globalThis.__weDispatchMedia = function(propsEvent, playbackState, positionSec, 
         position: Number(positionSec) || 0,
         duration: Number(durationSec) || 0,
     };
+    let thumbnailEvent = null;
+    if (thumbnail) {
+        const color = (c) => new Vec3(c[0], c[1], c[2]);
+        thumbnailEvent = {
+            hasThumbnail: thumbnail.hasThumbnail,
+            primaryColor: color(thumbnail.primaryColor),
+            secondaryColor: color(thumbnail.secondaryColor),
+            tertiaryColor: color(thumbnail.tertiaryColor),
+            textColor: color(thumbnail.textColor),
+            highContrastColor: color(thumbnail.highContrastColor),
+        };
+    }
     for (let i = 0; i < globalThis.__weScripts.length; i++) {
         const rec = globalThis.__weScripts[i];
         if (!rec) continue;
+        if (thumbnailEvent && rec.mediaThumbnailChanged) {
+            try { rec.mediaThumbnailChanged(thumbnailEvent); } catch (_) {}
+        }
         if (rec.mediaStatusChanged) {
             try { rec.mediaStatusChanged(statusEvent); } catch (_) {}
         }
@@ -1301,6 +1452,7 @@ pub(crate) fn wrap_scenescript_factory(source: &str) -> String {
              mediaPlaybackChanged: typeof mediaPlaybackChanged === 'function' ? mediaPlaybackChanged : null,\n\
              mediaTimelineChanged: typeof mediaTimelineChanged === 'function' ? mediaTimelineChanged : null,\n\
              mediaStatusChanged: typeof mediaStatusChanged === 'function' ? mediaStatusChanged : null,\n\
+             mediaThumbnailChanged: typeof mediaThumbnailChanged === 'function' ? mediaThumbnailChanged : null,\n\
              applyUserProperties: typeof applyUserProperties === 'function' ? applyUserProperties : null,\n\
          }};\n\
          }})"

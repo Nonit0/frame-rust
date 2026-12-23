@@ -15,13 +15,16 @@ use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
 use crate::error::{Result, WebError};
 use crate::native::{self, NativeInput};
-use crate::protocol::{WALLPAPER_PROTOCOL_SCHEME, build_entry_url, serve_local_asset};
+use crate::protocol::{
+    WALLPAPER_PROTOCOL_SCHEME, build_entry_url, guess_mime_type, serve_local_asset,
+    user_file_root_url, user_file_value,
+};
 use crate::shim::{
     MediaPlaybackState, MediaPropertiesEvent, MediaThumbnailEvent, MediaTimelineEvent,
     build_apply_general_properties_js, build_apply_user_properties_js, build_audio_dispatch_js,
     build_directory_files_js, build_media_properties_js, build_media_thumbnail_js,
     build_preload_shim_js_with_options, build_resolve_random_file_js, build_set_paused_js,
-    project_properties_to_js_map,
+    build_user_files_js, project_properties_to_js_map,
 };
 
 /// IPC message emitted by the Wallpaper Engine JS shim back to the Rust host.
@@ -62,6 +65,9 @@ pub struct WebWallpaperConfig {
     pub language: String,
     /// Optional parsed `project.json` for initial `applyUserProperties`.
     pub project: Option<WallpaperProject>,
+    /// Files and folders the user chose, by property. The page can read them and no others, so
+    /// paths from `project.json` must not be here.
+    pub user_files: BTreeMap<String, PathBuf>,
     /// Enable WebView2 DevTools (default `false` for lower memory/overhead).
     pub devtools: bool,
     /// Mute Chromium/WebView2 audio playback for this web wallpaper.
@@ -113,6 +119,8 @@ pub struct WebWallpaperView {
     dom_ready: Arc<AtomicBool>,
     ipc_inbox: Arc<Mutex<Vec<WebIpcMessage>>>,
     directory_bindings: BTreeMap<String, PathBuf>,
+    /// Those whose files the page gets all at once.
+    fetched_directories: Vec<String>,
     random_counter: usize,
 }
 
@@ -169,7 +177,34 @@ impl WebWallpaperView {
                 "\n;(function(){{var t={transform_json};function applyFlip(){{if(document.documentElement){{document.documentElement.style.transform=t;document.documentElement.style.transformOrigin='center center';}}}}applyFlip();document.addEventListener('DOMContentLoaded',applyFlip,{{once:true}});}})();\n"
             ));
         }
+        preload_js.push_str(&build_user_files_js(
+            &build_entry_url(""),
+            &user_file_root_url(),
+        ));
         let root_for_protocol = config.root_dir.clone();
+        let allowed_files: Vec<PathBuf> = config
+            .user_files
+            .values()
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .collect();
+        let directory_bindings: BTreeMap<String, PathBuf> = config
+            .user_files
+            .iter()
+            .filter(|(_, path)| path.is_dir())
+            .map(|(key, path)| (key.clone(), path.clone()))
+            .collect();
+        let is_fetched_whole = |key: &String| {
+            config
+                .project
+                .as_ref()
+                .and_then(|project| project.general.properties.get(key)?.mode.as_deref())
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("fetchall"))
+        };
+        let fetched_directories: Vec<String> = directory_bindings
+            .keys()
+            .filter(|key| is_fetched_whole(key))
+            .cloned()
+            .collect();
         let entry_url = build_entry_url(&config.entry_file);
 
         let ipc_inbox: Arc<Mutex<Vec<WebIpcMessage>>> = Arc::new(Mutex::new(Vec::new()));
@@ -196,6 +231,7 @@ impl WebWallpaperView {
             }
             let mut web_context = WebContext::new(Some(data_dir.clone()));
             let root_for_protocol = root_for_protocol.clone();
+            let allowed_files = allowed_files.clone();
             let ipc_sink = Arc::clone(&ipc_sink);
             let dom_ready_sink = Arc::clone(&dom_ready_sink);
             let builder = WebViewBuilder::new_with_web_context(&mut web_context)
@@ -205,7 +241,7 @@ impl WebWallpaperView {
                 .with_devtools(config.devtools)
                 .with_initialization_script(&preload_js)
                 .with_custom_protocol(WALLPAPER_PROTOCOL_SCHEME.to_string(), move |_wv_id, req| {
-                    serve_local_asset(&root_for_protocol, &req)
+                    serve_local_asset(&root_for_protocol, &allowed_files, &req)
                 })
                 .with_ipc_handler(move |req| {
                     if let Ok(val) = serde_json::from_str::<Value>(req.body()) {
@@ -296,7 +332,8 @@ impl WebWallpaperView {
             needs_media_resync: false,
             dom_ready,
             ipc_inbox,
-            directory_bindings: BTreeMap::new(),
+            directory_bindings,
+            fetched_directories,
             random_counter: 0,
         })
     }
@@ -398,6 +435,10 @@ impl WebWallpaperView {
                 WebIpcMessage::DomReady => {
                     self.needs_media_resync = true;
                     self.input.refresh();
+                    for name in &self.fetched_directories {
+                        let files = self.media_files(name);
+                        let _ = self.notify_directory_files(name, &files, false);
+                    }
                 }
                 WebIpcMessage::CrossOriginIframe => {
                     self.has_cross_origin_iframe = true;
@@ -422,19 +463,36 @@ impl WebWallpaperView {
     }
 
     fn pick_random_file(&mut self, property_name: &str) -> Option<String> {
-        let dir = self.directory_bindings.get(property_name)?;
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-            .ok()?
-            .filter_map(|e| e.ok().map(|entry| entry.path()))
-            .filter(|p| p.is_file())
-            .collect();
-        files.sort();
+        let mut files = self.media_files(property_name);
         if files.is_empty() {
             return None;
         }
         let idx = self.random_counter % files.len();
         self.random_counter = self.random_counter.wrapping_add(1);
-        Some(files[idx].to_string_lossy().replace('\\', "/"))
+        Some(files.swap_remove(idx))
+    }
+
+    /// Pictures, videos and sounds in the folder of a `directory` property, as the page gets them.
+    fn media_files(&self, property_name: &str) -> Vec<String> {
+        let Some(entries) = self
+            .directory_bindings
+            .get(property_name)
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+        else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                let mime = guess_mime_type(path);
+                path.is_file()
+                    && ["image/", "video/", "audio/"]
+                        .iter()
+                        .any(|kind| mime.starts_with(kind))
+            })
+            .collect();
+        files.sort();
+        files.iter().map(|path| user_file_value(path)).collect()
     }
 
     /// Sends updated user properties to `window.wallpaperPropertyListener.applyUserProperties`.
